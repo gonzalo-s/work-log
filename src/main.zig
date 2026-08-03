@@ -433,29 +433,31 @@ const WorkLogApp = struct {
         _ = window_id;
         if (target_date.len != 10) return;
 
-        var result_buf: [8192]u8 = undefined;
-        var pos: usize = 0;
+        var result: std.ArrayList(u8) = .empty;
+        defer result.deinit(std.heap.page_allocator);
 
         for (self.entries[0..self.entry_count]) |entry| {
             if (std.mem.eql(u8, &entry.date, target_date[0..10])) {
                 const text = entry.text_buf[0..entry.text_len];
-                if (pos + text.len + 1 <= result_buf.len) {
-                    if (pos > 0) {
-                        result_buf[pos] = '\n';
-                        pos += 1;
-                    }
-                    @memcpy(result_buf[pos .. pos + text.len], text);
-                    pos += text.len;
+                if (result.items.len > 0) {
+                    result.append(std.heap.page_allocator, '\n') catch {
+                        setStatus("Copy failed: out of memory.");
+                        return;
+                    };
                 }
+                result.appendSlice(std.heap.page_allocator, text) catch {
+                    setStatus("Copy failed: out of memory.");
+                    return;
+                };
             }
         }
 
-        if (pos == 0) {
+        if (result.items.len == 0) {
             setStatus("No entries for this day.");
             return;
         }
 
-        writeSystemClipboard(result_buf[0..pos]);
+        writeSystemClipboard(result.items);
         setStatus("Copied day entries to clipboard.");
     }
 
@@ -1195,22 +1197,17 @@ fn readClipboardWindows(out_buf: *[max_text_len]u8) ?[]const u8 {
 }
 
 fn writeClipboardWindows(text: []const u8) void {
-    var wide_buf: [max_text_len + 1]u16 = undefined;
-    var wide_len: usize = 0;
-    for (text) |byte| {
-        if (wide_len >= max_text_len) break;
-        wide_buf[wide_len] = byte;
-        wide_len += 1;
-    }
-    wide_buf[wide_len] = 0;
-
+    const wide_len = text.len;
     const byte_size = (wide_len + 1) * 2;
     const hmem = w32.GlobalAlloc(w32.GMEM_MOVEABLE, byte_size) orelse return;
     const ptr = w32.GlobalLock(hmem) orelse {
         _ = w32.GlobalFree(hmem);
         return;
     };
-    @memcpy(ptr[0 .. wide_len + 1], wide_buf[0 .. wide_len + 1]);
+    for (text, 0..) |byte, i| {
+        ptr[i] = byte;
+    }
+    ptr[wide_len] = 0;
     _ = w32.GlobalUnlock(hmem);
 
     if (w32.OpenClipboard(null) == 0) {

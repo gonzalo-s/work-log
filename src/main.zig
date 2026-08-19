@@ -94,15 +94,37 @@ const app_bridge_policies = [_]native_sdk.BridgeCommandPolicy{
 };
 const tray_items = [_]native_sdk.TrayMenuItem{
     .{ .id = 1, .label = "Store Clipboard (default Ctrl+Alt+L)", .command = "app.store" },
-    .{ .id = 2, .label = "Show Window" },
+    .{ .id = 2, .label = "Show Window", .command = "app.show-window" },
+    .{ .id = 3, .separator = true },
+    .{ .id = 4, .label = "Exit", .command = "app.exit" },
 };
 const tray_icon_for_light_taskbar = "assets/icon.ico";
 const tray_icon_for_dark_taskbar = "assets/icon-white.ico";
 
+// Embedded so the built exe is a single portable file: on Windows these
+// bytes are self-extracted (see extractPortableAssets) into the app's
+// %APPDATA% folder at startup rather than requiring an "assets" folder
+// and a WebView2Loader.dll to sit next to the exe. @embedFile can't reach
+// outside its module's root ("outside package path"), and main.zig's
+// module root is src/ - so these are copies of the top-level assets/
+// files, kept under src/assets/ purely so they're embeddable; the
+// top-level assets/ originals are unchanged and still used for
+// packaging and the non-Windows/dev-mode relative-path fallback below.
+// The loader is named .dat, not .dll, only because it's written out with
+// the real WebView2Loader.dll name at extraction time regardless.
+const embedded_webview2_loader = @embedFile("assets/webview2loader.dat");
+const embedded_tray_icon_light = @embedFile("assets/icon.ico");
+const embedded_tray_icon_dark = @embedFile("assets/icon-white.ico");
+
+var tray_icon_light_path_buf: [512]u8 = undefined;
+var tray_icon_light_path_len: usize = 0;
+var tray_icon_dark_path_buf: [512]u8 = undefined;
+var tray_icon_dark_path_len: usize = 0;
+
 fn trayIconPathFor(scheme: platform.ColorScheme) []const u8 {
     return switch (scheme) {
-        .dark => tray_icon_for_dark_taskbar,
-        .light => tray_icon_for_light_taskbar,
+        .dark => if (tray_icon_dark_path_len > 0) tray_icon_dark_path_buf[0..tray_icon_dark_path_len] else tray_icon_for_dark_taskbar,
+        .light => if (tray_icon_light_path_len > 0) tray_icon_light_path_buf[0..tray_icon_light_path_len] else tray_icon_for_light_taskbar,
     };
 }
 const shell_views = [_]native_sdk.ShellView{
@@ -323,6 +345,7 @@ const WorkLogApp = struct {
             .tooltip = "Work Log - your shortcut (default Ctrl+Alt+L) to store",
             .items = &tray_items,
         });
+        setupTrayOnlyWindow();
         try runtime.startTimer(hotkey_timer_id, hotkey_interval_ns, true);
     }
 
@@ -337,6 +360,15 @@ const WorkLogApp = struct {
                     self.handleCopyDay(runtime, cmd.window_id, cmd.name[13..23]);
                 } else if (std.mem.startsWith(u8, cmd.name, "app.delete-")) {
                     self.handleDelete(runtime, cmd.window_id, cmd.name[11..]);
+                } else if (std.mem.eql(u8, cmd.name, "app.show-window")) {
+                    if (main_hwnd) |hwnd| {
+                        _ = w32.ShowWindow(hwnd, w32.SW_SHOW);
+                        _ = w32.SetForegroundWindow(hwnd);
+                    }
+                } else if (std.mem.eql(u8, cmd.name, "app.exit")) {
+                    if (main_hwnd) |hwnd| {
+                        _ = w32.DestroyWindow(hwnd);
+                    }
                 }
             },
             .timer => |timer| {
@@ -573,6 +605,37 @@ const WorkLogApp = struct {
         return buf[0 .. dir_len + suffix.len];
     }
 
+    /// Writes the embedded WebView2Loader.dll and tray icons out to the
+    /// app's %APPDATA% folder and points the OS DLL search path and the
+    /// tray icon paths at them, so the shipped exe needs no companion
+    /// "assets" folder or WebView2Loader.dll sitting next to it - the
+    /// whole app is a single portable .exe. Must run before the WebView
+    /// (and therefore WebView2Loader.dll) is loaded, i.e. before
+    /// runner.runWithOptions in main().
+    fn extractPortableAssets(self: *@This()) void {
+        if (builtin.os.tag != .windows) return;
+        if (self.data_path_len < 8) return;
+        const dir_len = self.data_path_len - 8; // strip trailing "data.csv"
+        const dir = self.data_path_buf[0..dir_len];
+
+        var wide_dir: [512]u16 = undefined;
+        if (dir_len >= wide_dir.len) return;
+        for (0..dir_len) |i| wide_dir[i] = dir[i];
+        wide_dir[dir_len] = 0;
+        _ = w32.SetDllDirectoryW(@ptrCast(&wide_dir));
+
+        var path_buf: [512]u8 = undefined;
+        _ = writeEmbeddedFile(dir, &path_buf, "WebView2Loader.dll", embedded_webview2_loader);
+        if (writeEmbeddedFile(dir, &path_buf, "icon.ico", embedded_tray_icon_light)) |path| {
+            @memcpy(tray_icon_light_path_buf[0..path.len], path);
+            tray_icon_light_path_len = path.len;
+        }
+        if (writeEmbeddedFile(dir, &path_buf, "icon-white.ico", embedded_tray_icon_dark)) |path| {
+            @memcpy(tray_icon_dark_path_buf[0..path.len], path);
+            tray_icon_dark_path_len = path.len;
+        }
+    }
+
     fn loadSettings(self: *@This()) void {
         if (builtin.os.tag != .windows) return;
         var path_buf: [512]u8 = undefined;
@@ -771,6 +834,74 @@ const WorkLogApp = struct {
         }
     }
 };
+
+/// Writes `bytes` to `<dir><name>` (always overwritten, so an updated exe
+/// always re-extracts a matching copy), returning the path written into
+/// `path_buf` on success or null if the path doesn't fit or the write
+/// fails. `dir` is expected to already end in a path separator.
+fn writeEmbeddedFile(dir: []const u8, path_buf: *[512]u8, name: []const u8, bytes: []const u8) ?[]const u8 {
+    if (dir.len + name.len >= path_buf.len) return null;
+    @memcpy(path_buf[0..dir.len], dir);
+    @memcpy(path_buf[dir.len .. dir.len + name.len], name);
+    const path = path_buf[0 .. dir.len + name.len];
+
+    var wide_path: [512]u16 = undefined;
+    for (0..path.len) |i| wide_path[i] = path[i];
+    wide_path[path.len] = 0;
+
+    const handle = w32.CreateFileW(@ptrCast(&wide_path), w32.GENERIC_WRITE, 0, null, w32.CREATE_ALWAYS, w32.FILE_ATTRIBUTE_NORMAL, null);
+    if (handle == w32.INVALID_HANDLE_VALUE) return null;
+    defer _ = w32.CloseHandle(handle);
+    var written: u32 = 0;
+    if (w32.WriteFile(handle, bytes.ptr, @intCast(bytes.len), &written, null) == 0) return null;
+    return path;
+}
+
+var main_hwnd: ?w32.HWND = null;
+var original_wndproc: w32.WNDPROC = null;
+
+/// Subclass proc installed over the SDK's own window procedure so a
+/// close (X button / Alt+F4) hides the window into the tray instead of
+/// destroying it. Every other message is forwarded unchanged to the
+/// original proc, so window sizing, tray/menu dispatch, etc. keep
+/// working exactly as the SDK implements them.
+fn trayWndProc(hwnd: w32.HWND, msg: w32.UINT, wparam: usize, lparam: isize) callconv(std.builtin.CallingConvention.winapi) isize {
+    if (msg == w32.WM_CLOSE) {
+        _ = w32.ShowWindow(hwnd, w32.SW_HIDE);
+        return 0;
+    }
+    const prev = original_wndproc orelse return 0;
+    return w32.CallWindowProcW(prev, hwnd, msg, wparam, lparam);
+}
+
+/// The SDK has no manifest option to hide a window from the taskbar or
+/// to keep it alive in the tray past a close - so this locates the
+/// already-created main window by its known SDK window-class/title and
+/// applies both behaviors with raw Win32 calls. If the window can't be
+/// found (e.g. a future SDK version renames the class), this silently
+/// no-ops and the app behaves as it did before: a normal taskbar window.
+fn setupTrayOnlyWindow() void {
+    if (builtin.os.tag != .windows) return;
+    const class_name = std.unicode.utf8ToUtf16LeStringLiteral("NativeSdkWindowsHost");
+    const title = std.unicode.utf8ToUtf16LeStringLiteral("Work Log");
+    const hwnd = w32.FindWindowW(class_name, title) orelse {
+        debugLog("setupTrayOnlyWindow: main window not found, skipping taskbar hide");
+        return;
+    };
+    main_hwnd = hwnd;
+
+    // Toggling WS_EX_TOOLWINDOW only takes effect in the taskbar once the
+    // window is hidden and re-shown, hence the hide/show cycle below.
+    const ex_style = w32.GetWindowLongPtrW(hwnd, w32.GWL_EXSTYLE);
+    const new_style = (ex_style | w32.WS_EX_TOOLWINDOW) & ~@as(isize, w32.WS_EX_APPWINDOW);
+    _ = w32.ShowWindow(hwnd, w32.SW_HIDE);
+    _ = w32.SetWindowLongPtrW(hwnd, w32.GWL_EXSTYLE, new_style);
+    _ = w32.ShowWindow(hwnd, w32.SW_SHOW);
+
+    const prev = w32.SetWindowLongPtrW(hwnd, w32.GWLP_WNDPROC, @bitCast(@intFromPtr(&trayWndProc)));
+    original_wndproc = @as(w32.WNDPROC, @ptrFromInt(@as(usize, @bitCast(prev))));
+    debugLog("setupTrayOnlyWindow: hidden from taskbar, close now minimizes to tray");
+}
 
 fn checkGlobalHotkey() bool {
     if (builtin.os.tag != .windows) return false;
@@ -1017,6 +1148,15 @@ const w32 = struct {
     const FILE_SHARE_WRITE: DWORD = 2;
     const KEYEVENTF_KEYUP: DWORD = 0x0002;
     const FILE_END: DWORD = 2;
+    const WM_CLOSE: UINT = 0x0010;
+    const GWL_EXSTYLE: c_int = -20;
+    const GWLP_WNDPROC: c_int = -4;
+    const WS_EX_TOOLWINDOW: isize = 0x00000080;
+    const WS_EX_APPWINDOW: isize = 0x00040000;
+    const SW_HIDE: c_int = 0;
+    const SW_SHOW: c_int = 5;
+
+    const WNDPROC = ?*const fn (hwnd: HWND, msg: UINT, wparam: usize, lparam: isize) callconv(std.builtin.CallingConvention.winapi) isize;
 
     const SECURITY_ATTRIBUTES = extern struct {
         nLength: DWORD = @sizeOf(SECURITY_ATTRIBUTES),
@@ -1031,12 +1171,20 @@ const w32 = struct {
     extern "user32" fn EmptyClipboard() callconv(std.builtin.CallingConvention.winapi) BOOL;
     extern "user32" fn GetAsyncKeyState(vKey: c_int) callconv(std.builtin.CallingConvention.winapi) c_short;
     extern "user32" fn keybd_event(bVk: u8, bScan: u8, dwFlags: DWORD, dwExtraInfo: usize) callconv(std.builtin.CallingConvention.winapi) void;
+    extern "user32" fn FindWindowW(lpClassName: ?[*:0]const u16, lpWindowName: ?[*:0]const u16) callconv(std.builtin.CallingConvention.winapi) ?HWND;
+    extern "user32" fn ShowWindow(hWnd: HWND, nCmdShow: c_int) callconv(std.builtin.CallingConvention.winapi) BOOL;
+    extern "user32" fn SetForegroundWindow(hWnd: HWND) callconv(std.builtin.CallingConvention.winapi) BOOL;
+    extern "user32" fn DestroyWindow(hWnd: HWND) callconv(std.builtin.CallingConvention.winapi) BOOL;
+    extern "user32" fn GetWindowLongPtrW(hWnd: HWND, nIndex: c_int) callconv(std.builtin.CallingConvention.winapi) isize;
+    extern "user32" fn SetWindowLongPtrW(hWnd: HWND, nIndex: c_int, dwNewLong: isize) callconv(std.builtin.CallingConvention.winapi) isize;
+    extern "user32" fn CallWindowProcW(lpPrevWndFunc: WNDPROC, hWnd: HWND, Msg: UINT, wParam: usize, lParam: isize) callconv(std.builtin.CallingConvention.winapi) isize;
     extern "kernel32" fn GlobalAlloc(uFlags: UINT, dwBytes: SIZE_T) callconv(std.builtin.CallingConvention.winapi) ?HANDLE;
     extern "kernel32" fn GlobalLock(hMem: HANDLE) callconv(std.builtin.CallingConvention.winapi) ?[*]align(1) u16;
     extern "kernel32" fn GlobalUnlock(hMem: HANDLE) callconv(std.builtin.CallingConvention.winapi) BOOL;
     extern "kernel32" fn GlobalFree(hMem: HANDLE) callconv(std.builtin.CallingConvention.winapi) ?HANDLE;
     extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: [*]u16, nSize: DWORD) callconv(std.builtin.CallingConvention.winapi) DWORD;
     extern "kernel32" fn CreateDirectoryW(lpPathName: [*:0]const u16, lpSecurityAttributes: ?*SECURITY_ATTRIBUTES) callconv(std.builtin.CallingConvention.winapi) BOOL;
+    extern "kernel32" fn SetDllDirectoryW(lpPathName: ?[*:0]const u16) callconv(std.builtin.CallingConvention.winapi) BOOL;
     extern "kernel32" fn CreateFileW(lpFileName: [*:0]const u16, dwDesiredAccess: DWORD, dwShareMode: DWORD, lpSecurityAttributes: ?*SECURITY_ATTRIBUTES, dwCreationDisposition: DWORD, dwFlagsAndAttributes: DWORD, hTemplateFile: ?HANDLE) callconv(std.builtin.CallingConvention.winapi) HANDLE;
     extern "kernel32" fn WriteFile(hFile: HANDLE, lpBuffer: [*]const u8, nNumberOfBytesToWrite: DWORD, lpNumberOfBytesWritten: ?*DWORD, lpOverlapped: ?*anyopaque) callconv(std.builtin.CallingConvention.winapi) BOOL;
     extern "kernel32" fn ReadFile(hFile: HANDLE, lpBuffer: [*]u8, nNumberOfBytesToRead: DWORD, lpNumberOfBytesRead: ?*DWORD, lpOverlapped: ?*anyopaque) callconv(std.builtin.CallingConvention.winapi) BOOL;
@@ -2203,6 +2351,7 @@ pub fn main(init: std.process.Init) !void {
     var app_state = WorkLogApp{};
     app_state.initDataPath();
     debugLogWithText("data path: ", app_state.dataPath());
+    app_state.extractPortableAssets();
     app_state.loadSettings();
     app_state.loadFromFile();
     debugLog("loaded entries from file");

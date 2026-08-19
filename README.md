@@ -1,13 +1,48 @@
 # Work Log
 
 A Windows desktop tool for logging what you work on without breaking your
-flow. Select any text (like a Jira ticket URL) in any application, press
-your global shortcut (**Ctrl+Alt+L** by default, changeable in Settings),
-and it's saved under today's date — no need to switch to this app first.
+flow. Select any text (like a Jira ticket URL or a task description) in
+any application, press a global shortcut, and it's saved under today's
+date — no need to switch to this app, no need to interrupt what you're
+doing. Work Log runs quietly from the system tray and stays out of your
+taskbar.
 
-Built on the [Native SDK](https://native-sdk.dev) using its WebView-shell
-architecture: the UI is generated HTML/CSS/JS served from an embedded
-WebView, with all app logic in Zig (`src/main.zig`).
+![Work Log screenshot](docs/screenshot.png)
+
+## Download
+
+[**Download work-log.exe**](https://github.com/gonzalo-s/work-log/releases/latest/download/work-log.exe)
+— a single portable file, no installer needed. Save it anywhere and run
+it; there's nothing else to unpack alongside it.
+
+See [Releases](https://github.com/gonzalo-s/work-log/releases) for
+release notes and older versions.
+
+## Why
+
+Logging what you worked on (which ticket, which task, when) is only
+useful if it's frictionless. If logging requires switching windows,
+finding the app, and typing something out, it stops happening the moment
+you're focused on something else. Work Log's entire interaction is:
+select text, press a shortcut. That's it — the entry is captured and
+timestamped without ever taking focus away from what you were doing.
+
+## How it works
+
+1. Select some text anywhere on your desktop — a Jira ticket ID, a Slack
+   message, a line from your terminal, anything.
+2. Press the global shortcut (**Ctrl+Alt+L** by default, changeable in
+   Settings).
+3. Work Log copies the selection and stores it under today's date. A
+   brief toast confirms what was saved.
+4. Open the app any time (from the tray icon) to browse entries by
+   month, week, or day, or to see analytics on time spent per ticket,
+   inferred from the gaps between consecutive entries.
+
+The app itself has no window in the taskbar — it lives entirely in the
+system tray. Closing its window just hides it; your data and the global
+shortcut keep working in the background. Right-click (or left-click) the
+tray icon for **Show Window** and **Exit**.
 
 ## Features
 
@@ -22,31 +57,37 @@ WebView, with all app logic in Zig (`src/main.zig`).
 - **Settings** — working hours, light/dark/auto theme, global shortcut,
   fill-gaps behavior.
 - **CSV export** — back up all entries via the native Save dialog.
-- **System tray** — runs from the tray with an icon that adapts to
-  Windows light/dark taskbar theme.
+- **System tray** — hidden from the taskbar; lives in the tray with an
+  icon that adapts to Windows light/dark theme. Closing the window hides
+  it to the tray instead of quitting; use the tray menu's Show Window /
+  Exit to bring it back or quit for real.
 - **About panel** — in-app explanation of how the app works.
-
-## Commands
-
-```sh
-native dev     # build and run the app with hot reload
-native test    # run the app's test suite
-native build   # produce a ReleaseFast binary in zig-out/bin/
-native check   # validate app.zon
-```
-
-## Packaging
-
-```sh
-native build
-native package-windows --binary zig-out/bin/work-log.exe --output zig-out/package/windows
-```
-
-Produces a portable folder (`zig-out/package/windows/`) — copy it anywhere
-and run `bin\work-log.exe`. There is currently no installer; the Native
-SDK's packaging step only produces the portable artifact.
 
 ## Data storage
 
 Entries are stored as tab-separated `date\ttimestamp\ttext` lines in
 `%APPDATA%\work-log\data.csv`. Settings live alongside in `settings.txt`.
+Nothing is sent anywhere else — everything stays on your machine.
+
+## Building from source
+
+Built on the [Native SDK](https://native-sdk.dev) using its WebView-shell
+architecture: the UI is generated HTML/CSS/JS served from an embedded
+WebView, with all app logic in Zig (`src/main.zig`).
+
+```sh
+native dev     # build and run the app with hot reload
+native test    # run the app's test suite
+native build   # produce a portable ReleaseFast binary in zig-out/bin/
+native check   # validate app.zon
+```
+
+`native build` alone produces `zig-out/bin/work-log.exe` as a single,
+fully portable file — copy it anywhere and run it directly. WebView2Loader.dll
+and the tray icons are embedded in the exe and self-extracted to
+`%APPDATA%\work-log\` (next to the data file) the first time it runs, so
+no companion `assets/` folder or DLL needs to travel with it. There is
+currently no installer.
+
+(`native package-windows` still works and produces a folder-based
+artifact, but it's no longer necessary for distributing this app.)

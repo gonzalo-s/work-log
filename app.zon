@@ -3,7 +3,7 @@
     .name = "work-log",
     .display_name = "Work Log",
     .description = "A clipboard-based work logger with monthly calendar view.",
-    .version = "0.2.0",
+    .version = "0.3.0",
     .icons = .{"assets/icon.svg"},
     .platforms = .{ "windows", "macos", "linux" },
     .permissions = .{ "window", "command", "clipboard" },

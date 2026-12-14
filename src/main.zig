@@ -8,6 +8,9 @@ pub const panic = std.debug.FullPanic(native_sdk.debug.capturePanic);
 const window_width: f32 = 1000;
 const window_height: f32 = 700;
 
+/// Keep in sync with `.version` in app.zon (shown in the About panel).
+const app_version = "0.3.0";
+
 const max_entries = 512;
 const max_text_len = 512;
 const day_names = [7][]const u8{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
@@ -141,14 +144,23 @@ const shell_scene: native_sdk.ShellConfig = .{ .windows = &shell_windows };
 
 var hotkey_was_down: bool = false;
 
+// Rendered views are sized for the worst realistic month (hundreds of
+// entries, each emitted twice: label + full-text tooltip). These live in
+// static memory, not on the stack. The page shell (CSS/JS) is ~35 KB on
+// top of the view body.
+const view_buf_size = 512 * 1024;
+const html_buf_size = view_buf_size + 128 * 1024;
+var view_render_buf: [view_buf_size]u8 = undefined;
+
 const WorkLogApp = struct {
     entries: [max_entries]Entry = undefined,
     entry_count: usize = 0,
     data_path_buf: [512]u8 = undefined,
     data_path_len: usize = 0,
-    html_buf: [64 * 1024]u8 = undefined,
+    html_buf: [html_buf_size]u8 = undefined,
     html_len: usize = 0,
     pending_clipboard_read: bool = false,
+    clip_snapshot: ClipboardSnapshot = .{},
     started: bool = false,
     handlers: [12]native_sdk.bridge.Handler = undefined,
 
@@ -186,8 +198,8 @@ const WorkLogApp = struct {
     }
 
     fn renderCurrentViewJson(self: *@This(), output: []u8) []const u8 {
-        var cal_buf: [16 * 1024]u8 = undefined;
-        const cal_len = writeViewBody(&cal_buf, 0, self.entries[0..self.entry_count]);
+        const cal_buf = &view_render_buf;
+        const cal_len = writeViewBodyChecked(cal_buf, 0, self.entries[0..self.entry_count]);
 
         var pos: usize = 0;
         pos = appendStr(output, pos, "{\"html\":");
@@ -263,13 +275,14 @@ const WorkLogApp = struct {
             .light => "light",
             .dark => "dark",
         };
-        return std.fmt.bufPrint(output, "{{\"work_start_hour\":{d},\"work_end_hour\":{d},\"theme\":\"{s}\",\"fill_gaps\":{s},\"hotkey_mods\":{d},\"hotkey_key\":{d}}}", .{
+        return std.fmt.bufPrint(output, "{{\"work_start_hour\":{d},\"work_end_hour\":{d},\"theme\":\"{s}\",\"fill_gaps\":{s},\"hotkey_mods\":{d},\"hotkey_key\":{d},\"run_at_startup\":{s}}}", .{
             work_start_hour,
             work_end_hour,
             theme_str,
             @as([]const u8, if (fill_gaps) "true" else "false"),
             hotkey_mods,
             hotkey_key,
+            @as([]const u8, if (isRunAtStartupEnabled()) "true" else "false"),
         }) catch "{}";
     }
 
@@ -304,6 +317,18 @@ const WorkLogApp = struct {
         }
 
         self.saveSettings();
+        setStatus("Settings saved.");
+        if (jsonBoolField(payload, "run_at_startup")) |want| {
+            // Only touch the registry when the choice actually changes, so
+            // saving unrelated settings never rewrites the Run entry.
+            if (want != isRunAtStartupEnabled()) {
+                if (setRunAtStartup(want)) {
+                    setStatus(if (want) "Settings saved. Work Log will start with Windows." else "Settings saved. Work Log will no longer start with Windows.");
+                } else {
+                    setStatus("Settings saved, but the startup option could not be changed (it may be blocked by policy).");
+                }
+            }
+        }
         return self.renderCurrentViewJson(output);
     }
 
@@ -345,7 +370,7 @@ const WorkLogApp = struct {
             .tooltip = "Work Log - your shortcut (default Ctrl+Alt+L) to store",
             .items = &tray_items,
         });
-        setupTrayOnlyWindow();
+        setupTrayOnlyWindow(launchedFromStartup());
         try runtime.startTimer(hotkey_timer_id, hotkey_interval_ns, true);
     }
 
@@ -358,6 +383,10 @@ const WorkLogApp = struct {
                     self.handleStore(runtime, cmd.window_id);
                 } else if (std.mem.startsWith(u8, cmd.name, "app.copy-day-") and cmd.name.len >= 23) {
                     self.handleCopyDay(runtime, cmd.window_id, cmd.name[13..23]);
+                } else if (std.mem.startsWith(u8, cmd.name, "app.copy-entry-")) {
+                    self.handleCopyEntry(cmd.name["app.copy-entry-".len..]);
+                } else if (std.mem.startsWith(u8, cmd.name, "app.open-entry-")) {
+                    self.handleOpenEntry(runtime, cmd.name["app.open-entry-".len..]);
                 } else if (std.mem.startsWith(u8, cmd.name, "app.delete-")) {
                     self.handleDelete(runtime, cmd.window_id, cmd.name[11..]);
                 } else if (std.mem.eql(u8, cmd.name, "app.show-window")) {
@@ -375,6 +404,8 @@ const WorkLogApp = struct {
                 if (timer.id == hotkey_timer_id) {
                     if (checkGlobalHotkey()) {
                         showToast(runtime, "Checking entry...", "");
+                        self.clip_snapshot.deinit();
+                        self.clip_snapshot = snapshotClipboard();
                         simulateCtrlC();
                         self.pending_clipboard_read = true;
                         runtime.startTimer(clipboard_read_timer_id, clipboard_read_delay_ns, false) catch {};
@@ -383,6 +414,10 @@ const WorkLogApp = struct {
                     if (self.pending_clipboard_read) {
                         self.pending_clipboard_read = false;
                         self.handleStore(runtime, 1);
+                        // The capture borrowed the user's clipboard; give back
+                        // whatever text they had copied before the hotkey.
+                        restoreClipboard(&self.clip_snapshot);
+                        self.clip_snapshot.deinit();
                     }
                 }
             },
@@ -468,8 +503,10 @@ const WorkLogApp = struct {
         var result: std.ArrayList(u8) = .empty;
         defer result.deinit(std.heap.page_allocator);
 
+        var copied: usize = 0;
         for (self.entries[0..self.entry_count]) |entry| {
             if (std.mem.eql(u8, &entry.date, target_date[0..10])) {
+                copied += 1;
                 const text = entry.text_buf[0..entry.text_len];
                 if (result.items.len > 0) {
                     result.append(std.heap.page_allocator, '\n') catch {
@@ -490,33 +527,37 @@ const WorkLogApp = struct {
         }
 
         writeSystemClipboard(result.items);
-        setStatus("Copied day entries to clipboard.");
+        var status_tmp: [64]u8 = undefined;
+        const status = std.fmt.bufPrint(&status_tmp, "Copied {d} entries from {s}.", .{ copied, target_date[0..10] }) catch "Copied day entries to clipboard.";
+        setStatus(status);
+    }
+
+    fn handleCopyEntry(self: *@This(), key: []const u8) void {
+        const pos = findEntryByKey(self.entries[0..self.entry_count], key) orelse {
+            setStatus("Copy failed: entry not found.");
+            return;
+        };
+        const text = self.entries[pos].text_buf[0..self.entries[pos].text_len];
+        writeSystemClipboard(text);
+        var status_tmp: [128]u8 = undefined;
+        const display_len = @min(text.len, 80);
+        const status = std.fmt.bufPrint(&status_tmp, "Copied: {s}", .{text[0..display_len]}) catch "Copied entry to clipboard.";
+        setStatus(status);
+    }
+
+    fn handleOpenEntry(self: *@This(), runtime: *native_sdk.Runtime, key: []const u8) void {
+        const pos = findEntryByKey(self.entries[0..self.entry_count], key) orelse return;
+        const text = self.entries[pos].text_buf[0..self.entries[pos].text_len];
+        if (!isOpenableUrl(text)) return;
+        runtime.openExternalUrl(text) catch |err| {
+            debugLogWithText("handleOpenEntry: failed: ", @errorName(err));
+            setStatus("Could not open that link in the browser.");
+        };
     }
 
     fn handleDelete(self: *@This(), runtime: *native_sdk.Runtime, window_id: platform.WindowId, key: []const u8) void {
         debugLogWithText("handleDelete: key=", key);
-        const sep = std.mem.indexOf(u8, key, "-idx-") orelse return;
-        const date_str = key[0..sep];
-        if (date_str.len != 10) return;
-        const idx_str = key[sep + 5 ..];
-
-        var target_idx: usize = 0;
-        for (idx_str) |c| {
-            if (c < '0' or c > '9') return;
-            target_idx = target_idx * 10 + (c - '0');
-        }
-
-        var match_count: usize = 0;
-        var delete_pos: ?usize = null;
-        for (self.entries[0..self.entry_count], 0..) |entry, i| {
-            if (std.mem.eql(u8, &entry.date, date_str[0..10])) {
-                if (match_count == target_idx) {
-                    delete_pos = i;
-                    break;
-                }
-                match_count += 1;
-            }
-        }
+        const delete_pos = findEntryByKey(self.entries[0..self.entry_count], key);
 
         if (delete_pos) |dp| {
             debugLog("handleDelete: found entry, removing");
@@ -880,7 +921,7 @@ fn trayWndProc(hwnd: w32.HWND, msg: w32.UINT, wparam: usize, lparam: isize) call
 /// applies both behaviors with raw Win32 calls. If the window can't be
 /// found (e.g. a future SDK version renames the class), this silently
 /// no-ops and the app behaves as it did before: a normal taskbar window.
-fn setupTrayOnlyWindow() void {
+fn setupTrayOnlyWindow(start_hidden: bool) void {
     if (builtin.os.tag != .windows) return;
     const class_name = std.unicode.utf8ToUtf16LeStringLiteral("NativeSdkWindowsHost");
     const title = std.unicode.utf8ToUtf16LeStringLiteral("Work Log");
@@ -896,11 +937,137 @@ fn setupTrayOnlyWindow() void {
     const new_style = (ex_style | w32.WS_EX_TOOLWINDOW) & ~@as(isize, w32.WS_EX_APPWINDOW);
     _ = w32.ShowWindow(hwnd, w32.SW_HIDE);
     _ = w32.SetWindowLongPtrW(hwnd, w32.GWL_EXSTYLE, new_style);
-    _ = w32.ShowWindow(hwnd, w32.SW_SHOW);
+    // When launched by Windows at sign-in, stay in the tray: the user
+    // didn't ask to see the window, only for the hotkey to be live.
+    if (!start_hidden) _ = w32.ShowWindow(hwnd, w32.SW_SHOW);
 
     const prev = w32.SetWindowLongPtrW(hwnd, w32.GWLP_WNDPROC, @bitCast(@intFromPtr(&trayWndProc)));
     original_wndproc = @as(w32.WNDPROC, @ptrFromInt(@as(usize, @bitCast(prev))));
     debugLog("setupTrayOnlyWindow: hidden from taskbar, close now minimizes to tray");
+}
+
+// ---- Run at Windows startup -------------------------------------------
+//
+// Uses the per-user HKCU\...\Run key (no admin rights needed). The
+// registry itself is the source of truth rather than settings.txt, so
+// the checkbox always reflects what Windows will actually do - including
+// if the user removed the entry via Task Manager > Startup apps.
+
+const startup_flag = "--startup";
+const run_key_path = std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const run_value_name = std.unicode.utf8ToUtf16LeStringLiteral("WorkLog");
+
+/// Builds `"<exe_path>" --startup` as UTF-16, NUL-terminated. Returns the
+/// slice without the terminator, or null if it doesn't fit.
+fn buildStartupCommand(out: []u16, exe_path: []const u16) ?[]u16 {
+    const flag = std.unicode.utf8ToUtf16LeStringLiteral(" " ++ startup_flag);
+    const total = 1 + exe_path.len + 1 + flag.len;
+    if (total + 1 > out.len) return null;
+    out[0] = '"';
+    @memcpy(out[1 .. 1 + exe_path.len], exe_path);
+    out[1 + exe_path.len] = '"';
+    @memcpy(out[2 + exe_path.len .. total], flag);
+    out[total] = 0;
+    return out[0..total];
+}
+
+/// True if the process command line carries the startup flag as its own
+/// argument (not merely as part of the exe path).
+fn commandLineHasStartupFlag(cmdline: []const u16) bool {
+    const flag = std.unicode.utf8ToUtf16LeStringLiteral(startup_flag);
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u16, cmdline, i, flag)) |at| {
+        const end = at + flag.len;
+        const before_ok = at > 0 and (cmdline[at - 1] == ' ' or cmdline[at - 1] == '\t');
+        const after_ok = end == cmdline.len or cmdline[end] == ' ' or cmdline[end] == '\t';
+        if (before_ok and after_ok) return true;
+        i = end;
+    }
+    return false;
+}
+
+fn launchedFromStartup() bool {
+    if (builtin.os.tag != .windows) return false;
+    return commandLineHasStartupFlag(std.mem.span(w32.GetCommandLineW()));
+}
+
+fn isRunAtStartupEnabled() bool {
+    if (builtin.os.tag != .windows) return false;
+    var key: w32.HKEY = undefined;
+    if (w32.RegOpenKeyExW(w32.HKEY_CURRENT_USER, run_key_path, 0, w32.KEY_QUERY_VALUE, &key) != w32.ERROR_SUCCESS) return false;
+    defer _ = w32.RegCloseKey(key);
+    return w32.RegQueryValueExW(key, run_value_name, null, null, null, null) == w32.ERROR_SUCCESS;
+}
+
+/// Adds or removes the Run entry. Enabling writes the current exe path,
+/// so after moving the portable exe, toggling the option off and on again
+/// repoints a stale entry.
+fn setRunAtStartup(enable: bool) bool {
+    if (builtin.os.tag != .windows) return false;
+    var key: w32.HKEY = undefined;
+    if (w32.RegOpenKeyExW(w32.HKEY_CURRENT_USER, run_key_path, 0, w32.KEY_SET_VALUE, &key) != w32.ERROR_SUCCESS) {
+        debugLog("setRunAtStartup: could not open Run key");
+        return false;
+    }
+    defer _ = w32.RegCloseKey(key);
+
+    if (!enable) {
+        const rc = w32.RegDeleteValueW(key, run_value_name);
+        return rc == w32.ERROR_SUCCESS or rc == w32.ERROR_FILE_NOT_FOUND;
+    }
+
+    var exe_buf: [1024]u16 = undefined;
+    const exe_len = w32.GetModuleFileNameW(null, &exe_buf, exe_buf.len);
+    if (exe_len == 0 or exe_len >= exe_buf.len) return false;
+    var cmd_buf: [1100]u16 = undefined;
+    const cmd = buildStartupCommand(&cmd_buf, exe_buf[0..exe_len]) orelse return false;
+    const byte_len: w32.DWORD = @intCast((cmd.len + 1) * 2); // include NUL
+    const ok = w32.RegSetValueExW(key, run_value_name, 0, w32.REG_SZ, @ptrCast(cmd.ptr), byte_len) == w32.ERROR_SUCCESS;
+    if (!ok) debugLog("setRunAtStartup: RegSetValueExW failed");
+    return ok;
+}
+
+/// Extracts the exe path from a Run-key command of the form
+/// `"<path>" args...` (or an unquoted `<path> args...`).
+fn parseStartupCommandPath(cmd: []const u16) ?[]const u16 {
+    if (cmd.len == 0) return null;
+    if (cmd[0] == '"') {
+        const close = std.mem.indexOfScalarPos(u16, cmd, 1, '"') orelse return null;
+        if (close == 1) return null;
+        return cmd[1..close];
+    }
+    const end = std.mem.indexOfScalar(u16, cmd, ' ') orelse cmd.len;
+    return cmd[0..end];
+}
+
+/// If the user enabled "Start with Windows" and then moved or deleted the
+/// portable exe, the Run entry points at nothing. When that happens,
+/// repoint it at the exe that's running now. An entry whose target still
+/// exists is never touched, so launching a second copy elsewhere (e.g. a
+/// dev build) can't hijack it.
+fn repairStaleStartupEntry() void {
+    if (builtin.os.tag != .windows) return;
+    var key: w32.HKEY = undefined;
+    if (w32.RegOpenKeyExW(w32.HKEY_CURRENT_USER, run_key_path, 0, w32.KEY_QUERY_VALUE, &key) != w32.ERROR_SUCCESS) return;
+    var data: [1100]u16 = undefined;
+    var data_bytes: w32.DWORD = @sizeOf(@TypeOf(data)) - 2;
+    var value_type: w32.DWORD = 0;
+    const rc = w32.RegQueryValueExW(key, run_value_name, null, &value_type, @ptrCast(&data), &data_bytes);
+    _ = w32.RegCloseKey(key);
+    if (rc != w32.ERROR_SUCCESS or value_type != w32.REG_SZ) return;
+
+    var units: usize = data_bytes / 2;
+    data[units] = 0;
+    while (units > 0 and data[units - 1] == 0) units -= 1;
+    const path = parseStartupCommandPath(data[0..units]) orelse return;
+    if (path.len >= 1024) return;
+    var path_z: [1024]u16 = undefined;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    if (w32.GetFileAttributesW(@ptrCast(&path_z)) != w32.INVALID_FILE_ATTRIBUTES) return;
+
+    debugLog("repairStaleStartupEntry: startup target missing, repointing to current exe");
+    _ = setRunAtStartup(true);
 }
 
 fn checkGlobalHotkey() bool {
@@ -1192,6 +1359,30 @@ const w32 = struct {
     extern "kernel32" fn GetLocalTime(lpSystemTime: *SYSTEMTIME) callconv(std.builtin.CallingConvention.winapi) void;
     extern "kernel32" fn SetFilePointer(hFile: HANDLE, lDistanceToMove: c_long, lpDistanceToMoveHigh: ?*c_long, dwMoveMethod: DWORD) callconv(std.builtin.CallingConvention.winapi) DWORD;
     extern "kernel32" fn Sleep(dwMilliseconds: DWORD) callconv(std.builtin.CallingConvention.winapi) void;
+    extern "kernel32" fn GetModuleFileNameW(hModule: ?HANDLE, lpFilename: [*]u16, nSize: DWORD) callconv(std.builtin.CallingConvention.winapi) DWORD;
+    extern "kernel32" fn GetCommandLineW() callconv(std.builtin.CallingConvention.winapi) [*:0]const u16;
+    extern "kernel32" fn CreateMutexW(lpMutexAttributes: ?*SECURITY_ATTRIBUTES, bInitialOwner: BOOL, lpName: [*:0]const u16) callconv(std.builtin.CallingConvention.winapi) ?HANDLE;
+    extern "kernel32" fn GetLastError() callconv(std.builtin.CallingConvention.winapi) DWORD;
+    extern "kernel32" fn GetFileAttributesW(lpFileName: [*:0]const u16) callconv(std.builtin.CallingConvention.winapi) DWORD;
+    extern "user32" fn GetClipboardSequenceNumber() callconv(std.builtin.CallingConvention.winapi) DWORD;
+    extern "user32" fn IsIconic(hWnd: HWND) callconv(std.builtin.CallingConvention.winapi) BOOL;
+    const ERROR_ALREADY_EXISTS: DWORD = 183;
+    const INVALID_FILE_ATTRIBUTES: DWORD = 0xFFFFFFFF;
+    const SW_RESTORE: c_int = 9;
+
+    const HKEY = *opaque {};
+    const LSTATUS = i32;
+    const HKEY_CURRENT_USER: HKEY = @ptrFromInt(0x80000001);
+    const KEY_QUERY_VALUE: DWORD = 0x0001;
+    const KEY_SET_VALUE: DWORD = 0x0002;
+    const REG_SZ: DWORD = 1;
+    const ERROR_SUCCESS: LSTATUS = 0;
+    const ERROR_FILE_NOT_FOUND: LSTATUS = 2;
+    extern "advapi32" fn RegOpenKeyExW(hKey: HKEY, lpSubKey: [*:0]const u16, ulOptions: DWORD, samDesired: DWORD, phkResult: *HKEY) callconv(std.builtin.CallingConvention.winapi) LSTATUS;
+    extern "advapi32" fn RegCloseKey(hKey: HKEY) callconv(std.builtin.CallingConvention.winapi) LSTATUS;
+    extern "advapi32" fn RegQueryValueExW(hKey: HKEY, lpValueName: [*:0]const u16, lpReserved: ?*DWORD, lpType: ?*DWORD, lpData: ?[*]u8, lpcbData: ?*DWORD) callconv(std.builtin.CallingConvention.winapi) LSTATUS;
+    extern "advapi32" fn RegSetValueExW(hKey: HKEY, lpValueName: [*:0]const u16, Reserved: DWORD, dwType: DWORD, lpData: [*]const u8, cbData: DWORD) callconv(std.builtin.CallingConvention.winapi) LSTATUS;
+    extern "advapi32" fn RegDeleteValueW(hKey: HKEY, lpValueName: [*:0]const u16) callconv(std.builtin.CallingConvention.winapi) LSTATUS;
 
     const SYSTEMTIME = extern struct {
         wYear: u16,
@@ -1311,26 +1502,7 @@ fn readClipboardWindows(out_buf: *[max_text_len]u8) ?[]const u8 {
     var len: usize = 0;
     while (wide_ptr[len] != 0 and len < max_text_len) : (len += 1) {}
 
-    var utf8_pos: usize = 0;
-    for (0..len) |i| {
-        const cp: u21 = wide_ptr[i];
-        if (cp < 0x80) {
-            if (utf8_pos >= max_text_len) break;
-            out_buf[utf8_pos] = @intCast(cp);
-            utf8_pos += 1;
-        } else if (cp < 0x800) {
-            if (utf8_pos + 2 > max_text_len) break;
-            out_buf[utf8_pos] = @intCast(0xC0 | (cp >> 6));
-            out_buf[utf8_pos + 1] = @intCast(0x80 | (cp & 0x3F));
-            utf8_pos += 2;
-        } else {
-            if (utf8_pos + 3 > max_text_len) break;
-            out_buf[utf8_pos] = @intCast(0xE0 | (cp >> 12));
-            out_buf[utf8_pos + 1] = @intCast(0x80 | ((cp >> 6) & 0x3F));
-            out_buf[utf8_pos + 2] = @intCast(0x80 | (cp & 0x3F));
-            utf8_pos += 3;
-        }
-    }
+    const utf8_pos = utf16ToUtf8(out_buf, wide_ptr[0..len]);
 
     var trim_end = utf8_pos;
     while (trim_end > 0) {
@@ -1344,17 +1516,162 @@ fn readClipboardWindows(out_buf: *[max_text_len]u8) ?[]const u8 {
     return result;
 }
 
+/// Encodes UTF-16 code units as UTF-8, combining surrogate pairs (emoji
+/// and other characters above U+FFFF). Unpaired surrogates become U+FFFD.
+/// Stops before a character that wouldn't fit whole, so the output is
+/// always valid UTF-8. Returns the number of bytes written.
+fn utf16ToUtf8(out: []u8, units: []align(1) const u16) usize {
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i < units.len) {
+        var cp: u21 = units[i];
+        i += 1;
+        if (cp >= 0xD800 and cp <= 0xDBFF) {
+            if (i < units.len and units[i] >= 0xDC00 and units[i] <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (units[i] - 0xDC00);
+                i += 1;
+            } else cp = 0xFFFD;
+        } else if (cp >= 0xDC00 and cp <= 0xDFFF) {
+            cp = 0xFFFD;
+        }
+        const n = std.unicode.utf8CodepointSequenceLength(cp) catch unreachable;
+        if (o + n > out.len) break;
+        _ = std.unicode.utf8Encode(cp, out[o .. o + n]) catch unreachable;
+        o += n;
+    }
+    return o;
+}
+
+/// What was on the clipboard right before the hotkey's synthetic Ctrl+C,
+/// so it can be put back after the selection has been captured.
+const ClipboardSnapshot = struct {
+    /// Previous text (UTF-16, no terminator), or null if the clipboard held
+    /// no text (e.g. an image) - in that case nothing can be restored.
+    text: ?[]u16 = null,
+    sequence: u32 = 0,
+
+    fn deinit(self: *ClipboardSnapshot) void {
+        if (self.text) |t| std.heap.page_allocator.free(t);
+        self.text = null;
+    }
+};
+
+const max_snapshot_units = 4 * 1024 * 1024; // 8 MB of text is plenty
+
+fn snapshotClipboard() ClipboardSnapshot {
+    var snap: ClipboardSnapshot = .{};
+    if (builtin.os.tag != .windows) return snap;
+    snap.sequence = w32.GetClipboardSequenceNumber();
+    if (w32.OpenClipboard(null) == 0) return snap;
+    defer _ = w32.CloseClipboard();
+    const handle = w32.GetClipboardData(w32.CF_UNICODETEXT) orelse return snap;
+    const wide_ptr = w32.GlobalLock(handle) orelse return snap;
+    defer _ = w32.GlobalUnlock(handle);
+    var len: usize = 0;
+    while (wide_ptr[len] != 0) : (len += 1) {
+        if (len >= max_snapshot_units) return snap; // too big; don't restore
+    }
+    const copy = std.heap.page_allocator.alloc(u16, len) catch return snap;
+    for (0..len) |i| copy[i] = wide_ptr[i];
+    snap.text = copy;
+    return snap;
+}
+
+/// Puts the snapshot's text back on the clipboard, but only if the
+/// synthetic Ctrl+C actually replaced it (sequence number moved).
+fn restoreClipboard(snap: *const ClipboardSnapshot) void {
+    if (builtin.os.tag != .windows) return;
+    const text = snap.text orelse return;
+    if (w32.GetClipboardSequenceNumber() == snap.sequence) return;
+    const hmem = w32.GlobalAlloc(w32.GMEM_MOVEABLE, (text.len + 1) * 2) orelse return;
+    const ptr = w32.GlobalLock(hmem) orelse {
+        _ = w32.GlobalFree(hmem);
+        return;
+    };
+    for (text, 0..) |u, i| ptr[i] = u;
+    ptr[text.len] = 0;
+    _ = w32.GlobalUnlock(hmem);
+    if (w32.OpenClipboard(null) == 0) {
+        _ = w32.GlobalFree(hmem);
+        return;
+    }
+    _ = w32.EmptyClipboard();
+    if (w32.SetClipboardData(w32.CF_UNICODETEXT, hmem) == null) _ = w32.GlobalFree(hmem);
+    _ = w32.CloseClipboard();
+}
+
+/// True for a single http(s) URL with no whitespace or control chars -
+/// the same shape the SDK's openExternalUrl accepts.
+fn isOpenableUrl(text: []const u8) bool {
+    const has_scheme = std.mem.startsWith(u8, text, "https://") or std.mem.startsWith(u8, text, "http://");
+    if (!has_scheme) return false;
+    const host_start: usize = if (text[4] == 's') 8 else 7;
+    if (text.len <= host_start) return false;
+    for (text) |ch| {
+        if (ch <= 0x20 or ch == 0x7f) return false;
+    }
+    return true;
+}
+
+/// Resolves a "<YYYY-MM-DD>-idx-<n>" key (the n-th entry logged on that
+/// date, as rendered in the views) to its index in `entries`.
+fn findEntryByKey(entries: []const Entry, key: []const u8) ?usize {
+    const sep = std.mem.indexOf(u8, key, "-idx-") orelse return null;
+    const date_str = key[0..sep];
+    if (date_str.len != 10) return null;
+    const idx_str = key[sep + 5 ..];
+    if (idx_str.len == 0) return null;
+    const target_idx = std.fmt.parseUnsigned(usize, idx_str, 10) catch return null;
+
+    var match_count: usize = 0;
+    for (entries, 0..) |entry, i| {
+        if (std.mem.eql(u8, &entry.date, date_str[0..10])) {
+            if (match_count == target_idx) return i;
+            match_count += 1;
+        }
+    }
+    return null;
+}
+
+/// Decodes UTF-8 into UTF-16LE code units (surrogate pairs for code
+/// points above U+FFFF). Invalid bytes become U+FFFD. Returns the number
+/// of code units written; stops early if `out` is full.
+fn utf8ToUtf16(out: []align(1) u16, text: []const u8) usize {
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        var cp: u21 = 0xFFFD;
+        if (i + seq_len <= text.len) {
+            cp = std.unicode.utf8Decode(text[i .. i + seq_len]) catch 0xFFFD;
+        }
+        if (seq_len == 1 and text[i] >= 0x80) cp = 0xFFFD;
+        i += if (i + seq_len <= text.len) seq_len else 1;
+        if (cp >= 0x10000) {
+            if (o + 2 > out.len) break;
+            const v = cp - 0x10000;
+            out[o] = @intCast(0xD800 + (v >> 10));
+            out[o + 1] = @intCast(0xDC00 + (v & 0x3FF));
+            o += 2;
+        } else {
+            if (o + 1 > out.len) break;
+            out[o] = @intCast(cp);
+            o += 1;
+        }
+    }
+    return o;
+}
+
 fn writeClipboardWindows(text: []const u8) void {
-    const wide_len = text.len;
-    const byte_size = (wide_len + 1) * 2;
+    // UTF-16 never needs more code units than the UTF-8 input has bytes.
+    const max_units = text.len;
+    const byte_size = (max_units + 1) * 2;
     const hmem = w32.GlobalAlloc(w32.GMEM_MOVEABLE, byte_size) orelse return;
     const ptr = w32.GlobalLock(hmem) orelse {
         _ = w32.GlobalFree(hmem);
         return;
     };
-    for (text, 0..) |byte, i| {
-        ptr[i] = byte;
-    }
+    const wide_len = utf8ToUtf16(ptr[0..max_units], text);
     ptr[wide_len] = 0;
     _ = w32.GlobalUnlock(hmem);
 
@@ -1435,8 +1752,15 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
         \\.ents{flex:1;display:flex;flex-direction:column;gap:4px;overflow-y:auto}
         \\.ent{font-size:13px;padding:4px 6px;background:#f0f4ff;border-radius:4px;color:#1e40af;border:1px solid #dbeafe;display:flex;align-items:center;gap:6px;position:relative}
         \\.ent-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;cursor:default}
+        \\.ent-link{cursor:pointer}
+        \\.ent-link:hover{text-decoration:underline}
         \\.ent-del{cursor:pointer;color:#ef4444;font-size:20px;line-height:1;font-weight:700;opacity:0.6;flex-shrink:0;padding:2px 7px;border-radius:4px}
         \\.ent-del:hover{opacity:1;background:rgba(239,68,68,0.12)}
+        \\.ent-copy{cursor:pointer;flex-shrink:0;width:22px;height:22px;border-radius:4px;opacity:0.55;display:inline-flex;align-items:center;justify-content:center}
+        \\.ent-copy::before{content:"";width:14px;height:14px;background:currentColor;-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='9' y='9' width='13' height='13' rx='2'/%3E%3Cpath d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/%3E%3C/svg%3E") center/contain no-repeat}
+        \\.ent-copy:hover{opacity:1;background:rgba(59,130,246,0.15)}
+        \\.ent-copy.copied{opacity:1;color:#16a34a}
+        \\.ent-copy.copied::before{-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E")}
         \\.ent:hover .tooltip{display:block}
         \\.tooltip{display:none;position:absolute;left:0;top:100%;z-index:999;background:#1a1a2e;color:#fff;padding:6px 10px;border-radius:6px;font-size:13px;max-width:400px;word-break:break-all;white-space:normal;box-shadow:0 4px 12px rgba(0,0,0,0.2);pointer-events:none;margin-top:4px}
         \\.ne{font-size:12px;color:#d1d5db;font-style:italic}
@@ -1539,7 +1863,7 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
     pos = appendStr(buf, pos, "</div>");
 
     pos = appendStr(buf, pos, "<div id=\"cal-root\">");
-    pos = writeViewBody(buf, pos, entries);
+    pos = writeViewBodyChecked(buf, pos, entries);
     pos = appendStr(buf, pos, "</div>");
 
     pos = appendStr(buf, pos,
@@ -1554,6 +1878,7 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
         \\<option value="dark">Dark</option>
         \\</select></div>
         \\<div class="modal-row"><label for="set-fillgaps">Fill gaps in analytics</label><input type="checkbox" id="set-fillgaps"></div>
+        \\<div class="modal-row"><label for="set-startup">Start with Windows<br><span class="sub" style="font-size:12px;margin:0">Opens minimized to the tray at sign-in</span></label><input type="checkbox" id="set-startup"></div>
         \\<div class="modal-row"><label>Global shortcut</label><div class="hotkey-field"><span id="set-hotkey-display">Ctrl+Alt+L</span><button type="button" onclick="recordHotkey()">Record</button><button type="button" onclick="resetHotkey()">Reset</button></div></div>
         \\<div class="hotkey-hint" id="hotkey-hint">Default: Ctrl+Alt+L</div>
         \\<div class="modal-row"><label>Backup</label><button onclick="exportData()">Export CSV&hellip;</button></div>
@@ -1570,11 +1895,11 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
         \\<p class="sub" style="margin-bottom:6px"><b>How it works:</b></p>
         \\<ul style="margin:0 0 10px 18px;font-size:13px;color:#6b7280;line-height:1.6">
         \\<li>Select any text (like a Jira ticket URL) in any application and press your configured shortcut (default <b>Ctrl+Alt+L</b>) to save it under today's date - no need to switch to this app first.</li>
-        \\<li>Browse what you logged in the <b>Month</b>, <b>Week</b>, or <b>Day</b> view. Hover an entry to see its full text, and use the &times; to delete one.</li>
+        \\<li>Browse what you logged in the <b>Month</b>, <b>Week</b>, or <b>Day</b> view. Hover an entry to see its full text, use the copy icon to copy its full text, <b>Copy all</b> to copy a whole day, and the &times; to delete one.</li>
         \\<li><b>Analytics</b> shows how much time you spent on each ticket, based on the gap between when each one was logged.</li>
         \\<li>Use the gear icon to set your work hours, theme, global shortcut, fill-gaps behavior, and to export a CSV backup.</li>
         \\</ul>
-        \\<p class="sub" style="margin-bottom:0">Version 0.2.0</p>
+    ++ "<p class=\"sub\" style=\"margin-bottom:0\">Version " ++ app_version ++ "</p>\n" ++
         \\<div class="modal-actions">
         \\<button class="primary" onclick="closeAbout()">Close</button>
         \\</div>
@@ -1588,12 +1913,36 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
 
     pos = appendStr(buf, pos,
         \\<script>
-        \\async function copyDay(date){
+        \\function flashCopied(el){
+        \\  if(!el) return;
+        \\  el.classList.add("copied");
+        \\  setTimeout(function(){ el.classList.remove("copied"); }, 1200);
+        \\}
+        \\async function copyDay(date, el){
         \\  try{
         \\    if(window.zero&&window.zero.commands){
         \\      await window.zero.commands.invoke("app.copy-day-"+date);
+        \\      if(el){ const t=el.textContent; el.textContent="Copied!"; setTimeout(function(){ el.textContent=t; }, 1200); }
         \\    }
         \\  }catch(e){console.error(e)}
+        \\  refreshCalendar();
+        \\}
+        \\async function openEntry(date, idx){
+        \\  try{
+        \\    if(window.zero&&window.zero.commands){
+        \\      await window.zero.commands.invoke("app.open-entry-"+date+"-idx-"+idx);
+        \\    }
+        \\  }catch(e){console.error(e)}
+        \\  refreshCalendar();
+        \\}
+        \\async function copyEntry(el, date, idx){
+        \\  try{
+        \\    if(window.zero&&window.zero.commands){
+        \\      await window.zero.commands.invoke("app.copy-entry-"+date+"-idx-"+idx);
+        \\      flashCopied(el);
+        \\    }
+        \\  }catch(e){console.error(e)}
+        \\  refreshCalendar();
         \\}
         \\async function delEntry(date,idx){
         \\  try{
@@ -1767,6 +2116,7 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
         \\      populateHourSelect("set-end", s.work_end_hour);
         \\      document.getElementById("set-theme").value = s.theme;
         \\      document.getElementById("set-fillgaps").checked = !!s.fill_gaps;
+        \\      document.getElementById("set-startup").checked = !!s.run_at_startup;
         \\      pendingHotkeyMods = s.hotkey_mods;
         \\      pendingHotkeyKey = s.hotkey_key;
         \\      document.getElementById("set-hotkey-display").textContent = hotkeyLabel(pendingHotkeyMods, pendingHotkeyKey);
@@ -1802,6 +2152,7 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
         \\        work_end_hour: parseInt(document.getElementById("set-end").value, 10),
         \\        theme: document.getElementById("set-theme").value,
         \\        fill_gaps: document.getElementById("set-fillgaps").checked,
+        \\        run_at_startup: document.getElementById("set-startup").checked,
         \\        hotkey_mods: pendingHotkeyMods,
         \\        hotkey_key: pendingHotkeyKey
         \\      };
@@ -1840,6 +2191,16 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
     return pos;
 }
 
+/// Like writeViewBody, but if the view didn't fit (appendStr silently
+/// stops at the end of the buffer, which would leave broken markup), it
+/// replaces the partial output with a readable notice instead.
+fn writeViewBodyChecked(buf: []u8, pos_start: usize, entries: []const Entry) usize {
+    const pos = writeViewBody(buf, pos_start, entries);
+    if (pos < buf.len) return pos;
+    debugLog("writeViewBody: view exceeded buffer, rendering overflow notice");
+    return appendStr(buf, pos_start, "<div class=\"mtitle\">Too many entries to show in this view. Switch to Week or Day view.</div>");
+}
+
 fn writeViewBody(buf: []u8, pos_start: usize, entries: []const Entry) usize {
     return switch (view_mode) {
         .month => writeMonthBody(buf, pos_start, entries),
@@ -1848,6 +2209,43 @@ fn writeViewBody(buf: []u8, pos_start: usize, entries: []const Entry) usize {
         .analytics => writeAnalyticsBody(buf, pos_start, entries),
     };
 }
+
+/// Renders one entry chip: a trimmed label, a copy button (copies the
+/// full, untrimmed text), a delete button, and a hover tooltip with the
+/// full text. `idx` is the entry's position among that date's entries,
+/// which is how the copy/delete commands address it.
+fn writeEntryRow(buf: []u8, pos_start: usize, date: *const [10]u8, idx: u32, text: []const u8) usize {
+    var pos = pos_start;
+    if (isOpenableUrl(text)) {
+        pos = appendStr(buf, pos, "<div class=\"ent\"><span class=\"ent-text ent-link\" title=\"Open in browser\" onclick=\"openEntry('");
+        pos = appendStr(buf, pos, date);
+        pos = appendStr(buf, pos, "',");
+        pos = appendNum(buf, pos, @intCast(idx));
+        pos = appendStr(buf, pos, ")\">");
+    } else {
+        pos = appendStr(buf, pos, "<div class=\"ent\"><span class=\"ent-text\">");
+    }
+    const trim_len = 15;
+    if (text.len > trim_len) {
+        pos = appendStr(buf, pos, "...");
+        pos = htmlEscape(buf, pos, text[text.len - trim_len ..]);
+    } else {
+        pos = htmlEscape(buf, pos, text);
+    }
+    pos = appendStr(buf, pos, "</span><span class=\"ent-copy\" title=\"Copy full text\" onclick=\"copyEntry(this,'");
+    pos = appendStr(buf, pos, date);
+    pos = appendStr(buf, pos, "',");
+    pos = appendNum(buf, pos, @intCast(idx));
+    pos = appendStr(buf, pos, ")\"></span><span class=\"ent-del\" title=\"Delete\" onclick=\"delEntry('");
+    pos = appendStr(buf, pos, date);
+    pos = appendStr(buf, pos, "',");
+    pos = appendNum(buf, pos, @intCast(idx));
+    pos = appendStr(buf, pos, ")\">&times;</span><div class=\"tooltip\">");
+    pos = htmlEscape(buf, pos, text);
+    pos = appendStr(buf, pos, "</div></div>");
+    return pos;
+}
+
 
 fn writeDayCell(buf: []u8, pos_start: usize, entries: []const Entry, year: u16, month: u16, day: u16, dow: u16, today: *const [10]u8) usize {
     var pos = pos_start;
@@ -1865,22 +2263,7 @@ fn writeDayCell(buf: []u8, pos_start: usize, entries: []const Entry, year: u16, 
     var count: u32 = 0;
     for (entries) |entry| {
         if (std.mem.eql(u8, &entry.date, &date)) {
-            const text = entry.text_buf[0..entry.text_len];
-            pos = appendStr(buf, pos, "<div class=\"ent\"><span class=\"ent-text\">");
-            const trim_len = 15;
-            if (text.len > trim_len) {
-                pos = appendStr(buf, pos, "...");
-                pos = htmlEscape(buf, pos, text[text.len - trim_len ..]);
-            } else {
-                pos = htmlEscape(buf, pos, text);
-            }
-            pos = appendStr(buf, pos, "</span><span class=\"ent-del\" onclick=\"delEntry('");
-            pos = appendStr(buf, pos, &date);
-            pos = appendStr(buf, pos, "',");
-            pos = appendNum(buf, pos, @intCast(count));
-            pos = appendStr(buf, pos, ")\">&times;</span><div class=\"tooltip\">");
-            pos = htmlEscape(buf, pos, text);
-            pos = appendStr(buf, pos, "</div></div>");
+            pos = writeEntryRow(buf, pos, &date, count, entry.text_buf[0..entry.text_len]);
             count += 1;
         }
     }
@@ -1892,7 +2275,7 @@ fn writeDayCell(buf: []u8, pos_start: usize, entries: []const Entry, year: u16, 
     if (count > 0) {
         pos = appendStr(buf, pos, "<button class=\"cbtn\" onclick=\"copyDay('");
         pos = appendStr(buf, pos, &date);
-        pos = appendStr(buf, pos, "')\">Copy all</button>");
+        pos = appendStr(buf, pos, "',this)\">Copy all</button>");
     }
     pos = appendStr(buf, pos, "</div>");
     return pos;
@@ -2036,22 +2419,7 @@ fn writeDayBody(buf: []u8, pos_start: usize, entries: []const Entry) usize {
     var count: u32 = 0;
     for (entries) |entry| {
         if (std.mem.eql(u8, &entry.date, &date)) {
-            const text = entry.text_buf[0..entry.text_len];
-            pos = appendStr(buf, pos, "<div class=\"ent\"><span class=\"ent-text\">");
-            const trim_len = 15;
-            if (text.len > trim_len) {
-                pos = appendStr(buf, pos, "...");
-                pos = htmlEscape(buf, pos, text[text.len - trim_len ..]);
-            } else {
-                pos = htmlEscape(buf, pos, text);
-            }
-            pos = appendStr(buf, pos, "</span><span class=\"ent-del\" onclick=\"delEntry('");
-            pos = appendStr(buf, pos, &date);
-            pos = appendStr(buf, pos, "',");
-            pos = appendNum(buf, pos, @intCast(count));
-            pos = appendStr(buf, pos, ")\">&times;</span><div class=\"tooltip\">");
-            pos = htmlEscape(buf, pos, text);
-            pos = appendStr(buf, pos, "</div></div>");
+            pos = writeEntryRow(buf, pos, &date, count, entry.text_buf[0..entry.text_len]);
             count += 1;
         }
     }
@@ -2062,7 +2430,7 @@ fn writeDayBody(buf: []u8, pos_start: usize, entries: []const Entry) usize {
     if (count > 0) {
         pos = appendStr(buf, pos, "<button class=\"cbtn\" onclick=\"copyDay('");
         pos = appendStr(buf, pos, &date);
-        pos = appendStr(buf, pos, "')\">Copy all</button>");
+        pos = appendStr(buf, pos, "',this)\">Copy all</button>");
     }
     pos = appendStr(buf, pos, "</div></div>");
 
@@ -2343,12 +2711,46 @@ fn appendNum(buf: []u8, pos: usize, n: u16) usize {
     return appendStr(buf, pos, s);
 }
 
+// ~900 KB (entries + page buffer), so it lives in static memory rather
+// than on main()'s stack.
+var app_state: WorkLogApp = .{};
+
+/// Held for the whole process lifetime; the OS releases it on exit.
+var single_instance_mutex: ?w32.HANDLE = null;
+
+/// Returns false if another Work Log is already running in this user
+/// session. In that case its window is brought forward (unless this launch
+/// came from Windows startup, where staying silent is the right call).
+/// Two instances would each capture every hotkey press and overwrite each
+/// other's saves to the shared data file.
+fn acquireSingleInstance() bool {
+    if (builtin.os.tag != .windows) return true;
+    const name = std.unicode.utf8ToUtf16LeStringLiteral("Local\\dev.native_sdk.work_log.single_instance");
+    single_instance_mutex = w32.CreateMutexW(null, 0, name);
+    if (single_instance_mutex == null) return true; // can't tell; don't block startup
+    if (w32.GetLastError() != w32.ERROR_ALREADY_EXISTS) return true;
+
+    if (!launchedFromStartup()) {
+        const class_name = std.unicode.utf8ToUtf16LeStringLiteral("NativeSdkWindowsHost");
+        const title = std.unicode.utf8ToUtf16LeStringLiteral("Work Log");
+        if (w32.FindWindowW(class_name, title)) |hwnd| {
+            _ = w32.ShowWindow(hwnd, if (w32.IsIconic(hwnd) != 0) w32.SW_RESTORE else w32.SW_SHOW);
+            _ = w32.SetForegroundWindow(hwnd);
+        }
+    }
+    return false;
+}
+
 pub fn main(init: std.process.Init) !void {
     initLogPath();
+    if (!acquireSingleInstance()) {
+        debugLog("=== Work Log already running; activated existing instance and exiting ===");
+        return;
+    }
     debugLog("=== Work Log starting ===");
+    repairStaleStartupEntry();
     resetViewToToday();
     setStatus("Ready. Select text + your shortcut (default Ctrl+Alt+L) to store.");
-    var app_state = WorkLogApp{};
     app_state.initDataPath();
     debugLogWithText("data path: ", app_state.dataPath());
     app_state.extractPortableAssets();
@@ -2374,7 +2776,9 @@ pub fn main(init: std.process.Init) !void {
                 .allowed_origins = &bridge_origins,
                 .external_links = .{
                     .action = .open_system_browser,
-                    .allowed_urls = &.{"https://*"},
+                    // http too: some internal tools (intranets, on-prem
+                    // Jira) are still served over plain http.
+                    .allowed_urls = &.{ "https://*", "http://*" },
                 },
             },
         },
@@ -2487,4 +2891,129 @@ test "hotkeyMatches with a single-modifier combo" {
     const mods = hotkey_mod_shift;
     try std.testing.expect(hotkeyMatches(mods, false, false, true, false, true));
     try std.testing.expect(!hotkeyMatches(mods, false, false, false, false, true));
+}
+
+fn testEntry(date: []const u8, text: []const u8) Entry {
+    var e: Entry = undefined;
+    @memcpy(&e.date, date[0..10]);
+    e.timestamp = 0;
+    @memcpy(e.text_buf[0..text.len], text);
+    e.text_len = text.len;
+    return e;
+}
+
+test "findEntryByKey resolves the n-th entry of a given date" {
+    const entries = [_]Entry{
+        testEntry("2026-12-14", "a"),
+        testEntry("2026-12-15", "b"),
+        testEntry("2026-12-14", "c"),
+    };
+    try std.testing.expectEqual(@as(?usize, 0), findEntryByKey(&entries, "2026-12-14-idx-0"));
+    try std.testing.expectEqual(@as(?usize, 2), findEntryByKey(&entries, "2026-12-14-idx-1"));
+    try std.testing.expectEqual(@as(?usize, 1), findEntryByKey(&entries, "2026-12-15-idx-0"));
+    try std.testing.expectEqual(@as(?usize, null), findEntryByKey(&entries, "2026-12-14-idx-2"));
+    try std.testing.expectEqual(@as(?usize, null), findEntryByKey(&entries, "2026-12-14-idx-"));
+    try std.testing.expectEqual(@as(?usize, null), findEntryByKey(&entries, "2026-12-14-idx-x"));
+    try std.testing.expectEqual(@as(?usize, null), findEntryByKey(&entries, "bad"));
+}
+
+test "entry rows carry a copy button addressing the full entry" {
+    var buf: [4096]u8 = undefined;
+    const long_url = "https://jira.example.com/browse/PROJ-12345?focusedCommentId=1";
+    const len = writeEntryRow(&buf, 0, "2026-12-14", 3, long_url);
+    const html = buf[0..len];
+    try std.testing.expect(std.mem.indexOf(u8, html, "copyEntry(this,'2026-12-14',3)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "delEntry('2026-12-14',3)") != null);
+    // Full text is kept in the tooltip even though the label is trimmed.
+    try std.testing.expect(std.mem.indexOf(u8, html, "PROJ-12345?focusedCommentId=1</div>") != null);
+}
+
+test "utf8ToUtf16 handles ASCII, accents, and astral characters" {
+    var out: [16]u16 = undefined;
+    const n1 = utf8ToUtf16(&out, "a/b");
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 'a', '/', 'b' }, out[0..n1]);
+    const n2 = utf8ToUtf16(&out, "Jos\xc3\xa9"); // José
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 'J', 'o', 's', 0xE9 }, out[0..n2]);
+    const n3 = utf8ToUtf16(&out, "\xf0\x9f\x98\x80"); // U+1F600
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 0xD83D, 0xDE00 }, out[0..n3]);
+    const n4 = utf8ToUtf16(&out, "x\xffy"); // invalid byte -> U+FFFD
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 'x', 0xFFFD, 'y' }, out[0..n4]);
+}
+
+test "buildStartupCommand quotes the exe path and appends the flag" {
+    var out: [128]u16 = undefined;
+    const exe = std.unicode.utf8ToUtf16LeStringLiteral("C:\\My Tools\\work-log.exe");
+    const cmd = buildStartupCommand(&out, exe).?;
+    const expected = std.unicode.utf8ToUtf16LeStringLiteral("\"C:\\My Tools\\work-log.exe\" --startup");
+    try std.testing.expectEqualSlices(u16, expected, cmd);
+    try std.testing.expectEqual(@as(u16, 0), out[cmd.len]);
+    var tiny: [8]u16 = undefined;
+    try std.testing.expect(buildStartupCommand(&tiny, exe) == null);
+}
+
+test "commandLineHasStartupFlag only matches a standalone argument" {
+    const L = std.unicode.utf8ToUtf16LeStringLiteral;
+    try std.testing.expect(commandLineHasStartupFlag(L("\"C:\\x\\work-log.exe\" --startup")));
+    try std.testing.expect(commandLineHasStartupFlag(L("work-log.exe --startup --other")));
+    try std.testing.expect(!commandLineHasStartupFlag(L("\"C:\\x\\work-log.exe\"")));
+    try std.testing.expect(!commandLineHasStartupFlag(L("\"C:\\--startup\\work-log.exe\"")));
+    try std.testing.expect(!commandLineHasStartupFlag(L("work-log.exe --startupx")));
+}
+
+test "utf16ToUtf8 combines surrogate pairs and never splits a character" {
+    var out: [16]u8 = undefined;
+    // "a" + U+1F600 (surrogate pair) + "b"
+    const n = utf16ToUtf8(&out, &[_]u16{ 'a', 0xD83D, 0xDE00, 'b' });
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 'a', 0xF0, 0x9F, 0x98, 0x80, 'b' }, out[0..n]);
+    // lone high surrogate -> U+FFFD
+    const n2 = utf16ToUtf8(&out, &[_]u16{ 0xD83D, 'x' });
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xEF, 0xBF, 0xBD, 'x' }, out[0..n2]);
+    // a 3-byte char that doesn't fit in the remaining 2 bytes is dropped whole
+    var small: [3]u8 = undefined;
+    const n3 = utf16ToUtf8(&small, &[_]u16{ 'a', 0x20AC });
+    try std.testing.expectEqualSlices(u8, "a", small[0..n3]);
+}
+
+test "parseStartupCommandPath handles quoted and unquoted commands" {
+    const L = std.unicode.utf8ToUtf16LeStringLiteral;
+    try std.testing.expectEqualSlices(u16, L("C:/My Tools/work-log.exe"), parseStartupCommandPath(L("\"C:/My Tools/work-log.exe\" --startup")).?);
+    try std.testing.expectEqualSlices(u16, L("C:/x/work-log.exe"), parseStartupCommandPath(L("C:/x/work-log.exe --startup")).?);
+    try std.testing.expect(parseStartupCommandPath(L("\"unterminated")) == null);
+    try std.testing.expect(parseStartupCommandPath(L("")) == null);
+}
+
+test "isOpenableUrl accepts only single http(s) URLs" {
+    try std.testing.expect(isOpenableUrl("https://jira.example.com/browse/PROJ-1"));
+    try std.testing.expect(isOpenableUrl("http://intranet/page"));
+    try std.testing.expect(!isOpenableUrl("PROJ-1 fix login"));
+    try std.testing.expect(!isOpenableUrl("https://a.com/x see notes"));
+    try std.testing.expect(!isOpenableUrl("https://"));
+    try std.testing.expect(!isOpenableUrl("javascript:alert(1)"));
+    try std.testing.expect(!isOpenableUrl("file:///C:/secret.txt"));
+}
+
+test "URL entries render a clickable label; plain text does not" {
+    var buf: [4096]u8 = undefined;
+    const n1 = writeEntryRow(&buf, 0, "2026-12-14", 0, "https://jira.example.com/browse/PROJ-1");
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..n1], "openEntry('2026-12-14',0)") != null);
+    const n2 = writeEntryRow(&buf, 0, "2026-12-14", 1, "standup notes");
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..n2], "openEntry(") == null);
+}
+
+test "an overflowing view renders a notice instead of truncated markup" {
+    view_mode = .day;
+    var entries: [3]Entry = undefined;
+    const today = todayDateStr();
+    for (&entries) |*e| e.* = testEntry(&today, "https://jira.example.com/browse/PROJ-12345");
+    const pd = parseDateStr(&today);
+    view_year = @intCast(pd.year);
+    view_month = pd.month;
+    view_day = pd.day;
+    var tiny: [600]u8 = undefined;
+    const n = writeViewBodyChecked(&tiny, 0, &entries);
+    try std.testing.expect(n < tiny.len);
+    try std.testing.expect(std.mem.indexOf(u8, tiny[0..n], "Too many entries") != null);
+    var big: [16 * 1024]u8 = undefined;
+    const n2 = writeViewBodyChecked(&big, 0, &entries);
+    try std.testing.expect(std.mem.indexOf(u8, big[0..n2], "Too many entries") == null);
 }

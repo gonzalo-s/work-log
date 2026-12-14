@@ -51,23 +51,43 @@ tray icon for **Show Window** and **Exit**.
   anywhere on the desktop.
 - **Month / Week / Day views** — browse logged entries with real calendar
   navigation; delete entries inline.
+- **Copy and open entries** — copy a single entry's full text (e.g. the
+  complete URL) with its copy icon, or a whole day with **Copy all**.
+  Entries that are a link open in your default browser when clicked.
+- **Clipboard-friendly capture** — after the shortcut captures your
+  selection, whatever text you had on the clipboard before is put back.
 - **Analytics** — time spent per ticket, inferred from gaps between
   consecutive entries, with configurable working hours and a fill-gaps
   option for the last entry of the day.
 - **Settings** — working hours, light/dark/auto theme, global shortcut,
-  fill-gaps behavior.
+  fill-gaps behavior, and **Start with Windows** (launches minimized to
+  the tray at sign-in, via the per-user `Run` registry key; no admin
+  rights needed).
 - **CSV export** — back up all entries via the native Save dialog.
 - **System tray** — hidden from the taskbar; lives in the tray with an
   icon that adapts to Windows light/dark theme. Closing the window hides
   it to the tray instead of quitting; use the tray menu's Show Window /
-  Exit to bring it back or quit for real.
+  Exit to bring it back or quit for real. Only one instance runs at a
+  time; launching it again brings the existing window forward.
 - **About panel** — in-app explanation of how the app works.
 
 ## Data storage
 
 Entries are stored as tab-separated `date\ttimestamp\ttext` lines in
 `%APPDATA%\work-log\data.csv`. Settings live alongside in `settings.txt`.
-Nothing is sent anywhere else — everything stays on your machine.
+Your entries are never sent anywhere — everything stays on your machine.
+
+## Update checks
+
+About 30 seconds after launch and then once a day, Work Log asks the
+public GitHub Releases API whether a newer version exists. If one does,
+a banner and a notification offer to open the release page; **nothing is
+downloaded or installed automatically**. The request carries only a
+generic `WorkLog-UpdateCheck` user agent — no entries, settings, or
+user/machine details. Turn it off under Settings → *Check for updates
+automatically*, or use *Check now* for a one-off check. Requests go
+through WinHTTP, so the Windows proxy settings and certificate store are
+respected.
 
 ## Building from source
 
@@ -91,3 +111,15 @@ currently no installer.
 
 (`native package-windows` still works and produces a folder-based
 artifact, but it's no longer necessary for distributing this app.)
+
+## Releasing
+
+The update check compares the running version with the latest GitHub
+release's tag, so for every release:
+
+1. Bump the version in **both** `app.zon` (`.version`) and `src/main.zig`
+   (`app_version`).
+2. Build with `native build` and test the exe.
+3. Publish a GitHub release tagged `vX.Y.Z` (e.g. `v0.4.0`) with
+   `work-log.exe` attached. Pre-releases and drafts are ignored by the
+   check.

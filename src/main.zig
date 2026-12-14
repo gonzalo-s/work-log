@@ -10,7 +10,7 @@ const window_width: f32 = 1000;
 const window_height: f32 = 700;
 
 /// Keep in sync with `.version` in app.zon (shown in the About panel).
-const app_version = "0.3.0";
+const app_version = "0.4.0";
 
 const max_entries = 512;
 const max_text_len = 512;

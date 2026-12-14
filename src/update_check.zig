@@ -18,7 +18,10 @@ const builtin = @import("builtin");
 
 pub const repo_owner = "gonzalo-s";
 pub const repo_name = "work-log";
-pub const release_page_url = "https://github.com/" ++ repo_owner ++ "/" ++ repo_name ++ "/releases/latest";
+/// Everything under this prefix is the project's own GitHub pages; the
+/// WebView's external-link allowlist is scoped to it.
+pub const release_page_prefix = "https://github.com/" ++ repo_owner ++ "/" ++ repo_name ++ "/";
+pub const release_page_url = release_page_prefix ++ "releases/latest";
 const api_host = "api.github.com";
 const api_path = "/repos/" ++ repo_owner ++ "/" ++ repo_name ++ "/releases/latest";
 

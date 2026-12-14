@@ -416,7 +416,7 @@ const WorkLogApp = struct {
                 } else if (std.mem.startsWith(u8, cmd.name, "app.copy-entry-")) {
                     self.handleCopyEntry(cmd.name["app.copy-entry-".len..]);
                 } else if (std.mem.startsWith(u8, cmd.name, "app.open-entry-")) {
-                    self.handleOpenEntry(runtime, cmd.name["app.open-entry-".len..]);
+                    self.handleOpenEntry(cmd.name["app.open-entry-".len..]);
                 } else if (std.mem.startsWith(u8, cmd.name, "app.delete-")) {
                     self.handleDelete(runtime, cmd.window_id, cmd.name[11..]);
                 } else if (std.mem.eql(u8, cmd.name, "app.show-window")) {
@@ -584,14 +584,13 @@ const WorkLogApp = struct {
         setStatus(status);
     }
 
-    fn handleOpenEntry(self: *@This(), runtime: *native_sdk.Runtime, key: []const u8) void {
+    fn handleOpenEntry(self: *@This(), key: []const u8) void {
         const pos = findEntryByKey(self.entries[0..self.entry_count], key) orelse return;
         const text = self.entries[pos].text_buf[0..self.entries[pos].text_len];
-        if (!isOpenableUrl(text)) return;
-        runtime.openExternalUrl(text) catch |err| {
-            debugLogWithText("handleOpenEntry: failed: ", @errorName(err));
+        if (!openUrlInBrowser(text)) {
+            debugLogWithText("handleOpenEntry: could not open: ", text);
             setStatus("Could not open that link in the browser.");
-        };
+        }
     }
 
     fn handleDelete(self: *@This(), runtime: *native_sdk.Runtime, window_id: platform.WindowId, key: []const u8) void {
@@ -963,11 +962,29 @@ fn trayWndProc(hwnd: w32.HWND, msg: w32.UINT, wparam: usize, lparam: isize) call
 /// applies both behaviors with raw Win32 calls. If the window can't be
 /// found (e.g. a future SDK version renames the class), this silently
 /// no-ops and the app behaves as it did before: a normal taskbar window.
+const main_window_class = std.unicode.utf8ToUtf16LeStringLiteral("NativeSdkWindowsHost");
+const main_window_title = std.unicode.utf8ToUtf16LeStringLiteral("Work Log");
+
+/// Finds a top-level Work Log window, either the one owned by this
+/// process (`own = true`) or one owned by another process (`own = false`).
+/// Matching on the owning process matters when an older build without the
+/// single-instance guard is still running: its window has the same class
+/// and title, and grabbing it would hide/re-show the *other* app's window.
+fn findWorkLogWindow(own: bool) ?w32.HWND {
+    const self_pid = w32.GetCurrentProcessId();
+    var after: ?w32.HWND = null;
+    while (w32.FindWindowExW(null, after, main_window_class, main_window_title)) |hwnd| {
+        var pid: w32.DWORD = 0;
+        _ = w32.GetWindowThreadProcessId(hwnd, &pid);
+        if ((pid == self_pid) == own) return hwnd;
+        after = hwnd;
+    }
+    return null;
+}
+
 fn setupTrayOnlyWindow(start_hidden: bool) void {
     if (builtin.os.tag != .windows) return;
-    const class_name = std.unicode.utf8ToUtf16LeStringLiteral("NativeSdkWindowsHost");
-    const title = std.unicode.utf8ToUtf16LeStringLiteral("Work Log");
-    const hwnd = w32.FindWindowW(class_name, title) orelse {
+    const hwnd = findWorkLogWindow(true) orelse {
         debugLog("setupTrayOnlyWindow: main window not found, skipping taskbar hide");
         return;
     };
@@ -1441,7 +1458,11 @@ const w32 = struct {
     extern "user32" fn EmptyClipboard() callconv(std.builtin.CallingConvention.winapi) BOOL;
     extern "user32" fn GetAsyncKeyState(vKey: c_int) callconv(std.builtin.CallingConvention.winapi) c_short;
     extern "user32" fn keybd_event(bVk: u8, bScan: u8, dwFlags: DWORD, dwExtraInfo: usize) callconv(std.builtin.CallingConvention.winapi) void;
-    extern "user32" fn FindWindowW(lpClassName: ?[*:0]const u16, lpWindowName: ?[*:0]const u16) callconv(std.builtin.CallingConvention.winapi) ?HWND;
+    extern "user32" fn FindWindowExW(hWndParent: ?HWND, hWndChildAfter: ?HWND, lpszClass: ?[*:0]const u16, lpszWindow: ?[*:0]const u16) callconv(std.builtin.CallingConvention.winapi) ?HWND;
+    extern "user32" fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: ?*DWORD) callconv(std.builtin.CallingConvention.winapi) DWORD;
+    extern "kernel32" fn GetCurrentProcessId() callconv(std.builtin.CallingConvention.winapi) DWORD;
+    extern "shell32" fn ShellExecuteW(hwnd: ?HWND, lpOperation: ?[*:0]const u16, lpFile: [*:0]const u16, lpParameters: ?[*:0]const u16, lpDirectory: ?[*:0]const u16, nShowCmd: c_int) callconv(std.builtin.CallingConvention.winapi) ?*anyopaque;
+    const SW_SHOWNORMAL: c_int = 1;
     extern "user32" fn ShowWindow(hWnd: HWND, nCmdShow: c_int) callconv(std.builtin.CallingConvention.winapi) BOOL;
     extern "user32" fn SetForegroundWindow(hWnd: HWND) callconv(std.builtin.CallingConvention.winapi) BOOL;
     extern "user32" fn DestroyWindow(hWnd: HWND) callconv(std.builtin.CallingConvention.winapi) BOOL;
@@ -1716,6 +1737,20 @@ fn isOpenableUrl(text: []const u8) bool {
     return true;
 }
 
+/// Opens a logged http(s) URL in the user's default browser. The URL is
+/// re-validated here (http/https only, no whitespace or control chars), so
+/// ShellExecute can only ever be handed a web URL, never a file or command.
+fn openUrlInBrowser(url: []const u8) bool {
+    if (builtin.os.tag != .windows) return false;
+    if (!isOpenableUrl(url)) return false;
+    var wide: [max_text_len + 1]u16 = undefined;
+    const n = utf8ToUtf16(wide[0..max_text_len], url, false);
+    wide[n] = 0;
+    const rc = w32.ShellExecuteW(null, std.unicode.utf8ToUtf16LeStringLiteral("open"), @ptrCast(&wide), null, null, w32.SW_SHOWNORMAL);
+    // ShellExecuteW returns a value > 32 on success.
+    return @intFromPtr(rc) > 32;
+}
+
 /// Resolves a "<YYYY-MM-DD>-idx-<n>" key (the n-th entry logged on that
 /// date, as rendered in the views) to its index in `entries`.
 fn findEntryByKey(entries: []const Entry, key: []const u8) ?usize {
@@ -1737,12 +1772,22 @@ fn findEntryByKey(entries: []const Entry, key: []const u8) ?usize {
 }
 
 /// Decodes UTF-8 into UTF-16LE code units (surrogate pairs for code
-/// points above U+FFFF). Invalid bytes become U+FFFD. Returns the number
-/// of code units written; stops early if `out` is full.
-fn utf8ToUtf16(out: []align(1) u16, text: []const u8) usize {
+/// points above U+FFFF). Invalid bytes become U+FFFD. With `crlf`, a bare
+/// LF is written as CR LF (the Windows clipboard text convention; apps
+/// that expect it otherwise paste multi-line text as a single line).
+/// Returns the number of code units written; stops early if `out` is full.
+fn utf8ToUtf16(out: []align(1) u16, text: []const u8, crlf: bool) usize {
     var i: usize = 0;
     var o: usize = 0;
     while (i < text.len) {
+        if (crlf and text[i] == '\n' and (i == 0 or text[i - 1] != '\r')) {
+            if (o + 2 > out.len) break;
+            out[o] = '\r';
+            out[o + 1] = '\n';
+            o += 2;
+            i += 1;
+            continue;
+        }
         const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
         var cp: u21 = 0xFFFD;
         if (i + seq_len <= text.len) {
@@ -1766,15 +1811,16 @@ fn utf8ToUtf16(out: []align(1) u16, text: []const u8) usize {
 }
 
 fn writeClipboardWindows(text: []const u8) void {
-    // UTF-16 never needs more code units than the UTF-8 input has bytes.
-    const max_units = text.len;
+    // UTF-16 never needs more code units than the UTF-8 input has bytes,
+    // except that each LF may grow into CR LF.
+    const max_units = text.len + std.mem.count(u8, text, "\n");
     const byte_size = (max_units + 1) * 2;
     const hmem = w32.GlobalAlloc(w32.GMEM_MOVEABLE, byte_size) orelse return;
     const ptr = w32.GlobalLock(hmem) orelse {
         _ = w32.GlobalFree(hmem);
         return;
     };
-    const wide_len = utf8ToUtf16(ptr[0..max_units], text);
+    const wide_len = utf8ToUtf16(ptr[0..max_units], text, true);
     ptr[wide_len] = 0;
     _ = w32.GlobalUnlock(hmem);
 
@@ -1926,6 +1972,10 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
         \\:root[data-theme="dark"] .modal-panel input,:root[data-theme="dark"] .modal-panel select{background:#0f1117;color:#e5e7eb;border-color:#2d3140}
         \\:root[data-theme="dark"] .hotkey-field span{background:#0f1117;color:#e5e7eb}
         \\:root[data-theme="dark"] .hotkey-field button{background:#0f1117;color:#e5e7eb;border-color:#2d3140}
+        \\.modal-row > button{font-size:12px;padding:4px 10px;border:1px solid #d1d5db;border-radius:6px;cursor:pointer;background:#fff;color:#374151}
+        \\.modal-row > button:hover{background:#f3f4f6}
+        \\:root[data-theme="dark"] .modal-row > button{background:#0f1117;color:#e5e7eb;border-color:#2d3140}
+        \\:root[data-theme="dark"] .modal-row > button:hover{background:#2d3140}
         \\.update-banner{display:none;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap;margin:0 0 12px 0;padding:8px 12px;border-radius:8px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;font-size:14px}
         \\.update-banner button{font-size:13px;padding:5px 12px;border:1px solid #93c5fd;border-radius:6px;cursor:pointer;background:#fff;color:#1e40af}
         \\.update-banner button.primary{background:#3b82f6;border-color:#3b82f6;color:#fff}
@@ -2888,9 +2938,7 @@ fn acquireSingleInstance() bool {
     if (w32.GetLastError() != w32.ERROR_ALREADY_EXISTS) return true;
 
     if (!launchedFromStartup()) {
-        const class_name = std.unicode.utf8ToUtf16LeStringLiteral("NativeSdkWindowsHost");
-        const title = std.unicode.utf8ToUtf16LeStringLiteral("Work Log");
-        if (w32.FindWindowW(class_name, title)) |hwnd| {
+        if (findWorkLogWindow(false)) |hwnd| {
             _ = w32.ShowWindow(hwnd, if (w32.IsIconic(hwnd) != 0) w32.SW_RESTORE else w32.SW_SHOW);
             _ = w32.SetForegroundWindow(hwnd);
         }
@@ -2931,15 +2979,27 @@ pub fn main(init: std.process.Init) !void {
             .permissions = &app_permissions,
             .navigation = .{
                 .allowed_origins = &bridge_origins,
-                .external_links = .{
-                    .action = .open_system_browser,
-                    // http too: some internal tools (intranets, on-prem
-                    // Jira) are still served over plain http.
-                    .allowed_urls = &.{ "https://*", "http://*" },
-                },
+                .external_links = external_link_policy,
             },
         },
     }, init);
+}
+
+/// The SDK only honours host-qualified wildcards (a bare "https://*"
+/// matches nothing), so this stays narrow: only the project's GitHub pages,
+/// opened by the update banner. Logged entry URLs (any host) are opened by
+/// openUrlInBrowser after isOpenableUrl validation, so the WebView itself
+/// can't navigate anywhere else.
+const external_link_policy: native_sdk.security.ExternalLinkPolicy = .{
+    .action = .open_system_browser,
+    .allowed_urls = &.{update_check.release_page_prefix ++ "*"},
+};
+
+test "external link policy allows the release page and nothing else" {
+    const allows = native_sdk.security.allowsExternalUrl;
+    try std.testing.expect(allows(external_link_policy, update_check.release_page_url));
+    try std.testing.expect(!allows(external_link_policy, "https://github.com/someone-else/repo"));
+    try std.testing.expect(!allows(external_link_policy, "https://example.com/"));
 }
 
 test "today date string format" {
@@ -3087,14 +3147,24 @@ test "entry rows carry a copy button addressing the full entry" {
 
 test "utf8ToUtf16 handles ASCII, accents, and astral characters" {
     var out: [16]u16 = undefined;
-    const n1 = utf8ToUtf16(&out, "a/b");
+    const n1 = utf8ToUtf16(&out, "a/b", false);
     try std.testing.expectEqualSlices(u16, &[_]u16{ 'a', '/', 'b' }, out[0..n1]);
-    const n2 = utf8ToUtf16(&out, "Jos\xc3\xa9"); // José
+    const n2 = utf8ToUtf16(&out, "Jos\xc3\xa9", false); // José
     try std.testing.expectEqualSlices(u16, &[_]u16{ 'J', 'o', 's', 0xE9 }, out[0..n2]);
-    const n3 = utf8ToUtf16(&out, "\xf0\x9f\x98\x80"); // U+1F600
+    const n3 = utf8ToUtf16(&out, "\xf0\x9f\x98\x80", false); // U+1F600
     try std.testing.expectEqualSlices(u16, &[_]u16{ 0xD83D, 0xDE00 }, out[0..n3]);
-    const n4 = utf8ToUtf16(&out, "x\xffy"); // invalid byte -> U+FFFD
+    const n4 = utf8ToUtf16(&out, "x\xffy", false); // invalid byte -> U+FFFD
     try std.testing.expectEqualSlices(u16, &[_]u16{ 'x', 0xFFFD, 'y' }, out[0..n4]);
+}
+
+test "utf8ToUtf16 with crlf turns bare LF into CR LF but leaves CR LF alone" {
+    var out: [16]u16 = undefined;
+    const n1 = utf8ToUtf16(&out, "a\nb", true);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 'a', '\r', '\n', 'b' }, out[0..n1]);
+    const n2 = utf8ToUtf16(&out, "a\r\nb", true);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 'a', '\r', '\n', 'b' }, out[0..n2]);
+    const n3 = utf8ToUtf16(&out, "\n", true);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ '\r', '\n' }, out[0..n3]);
 }
 
 test "buildStartupCommand quotes the exe path and appends the flag" {

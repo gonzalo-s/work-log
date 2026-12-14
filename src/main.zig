@@ -2,6 +2,7 @@ const std = @import("std");
 const runner = @import("runner");
 const native_sdk = @import("native_sdk");
 const builtin = @import("builtin");
+const update_check = @import("update_check.zig");
 
 pub const panic = std.debug.FullPanic(native_sdk.debug.capturePanic);
 
@@ -18,6 +19,11 @@ const hotkey_timer_id: u64 = 42;
 const hotkey_interval_ns: u64 = 150_000_000;
 const clipboard_read_timer_id: u64 = 43;
 const clipboard_read_delay_ns: u64 = 200_000_000;
+const update_first_timer_id: u64 = 44;
+const update_daily_timer_id: u64 = 45;
+/// Let startup settle (and the network come up after sign-in) first.
+const update_first_delay_ns: u64 = 30 * std.time.ns_per_s;
+const update_interval_ns: u64 = 24 * std.time.ns_per_hour;
 
 const hotkey_mod_ctrl: u8 = 1;
 const hotkey_mod_alt: u8 = 2;
@@ -31,6 +37,7 @@ var work_end_hour: u8 = 17;
 var app_theme: Theme = .auto;
 var fill_gaps: bool = false;
 var show_weekends: bool = false;
+var check_updates: bool = true;
 var hotkey_mods: u8 = hotkey_mod_ctrl | hotkey_mod_alt;
 var hotkey_key: u8 = 'L';
 
@@ -94,6 +101,7 @@ const app_bridge_policies = [_]native_sdk.BridgeCommandPolicy{
     .{ .name = "app.save-settings", .permissions = &.{}, .origins = &bridge_origins },
     .{ .name = "app.export-data", .permissions = &.{}, .origins = &bridge_origins },
     .{ .name = "app.toggle-weekends", .permissions = &.{}, .origins = &bridge_origins },
+    .{ .name = "app.check-updates", .permissions = &.{}, .origins = &bridge_origins },
 };
 const tray_items = [_]native_sdk.TrayMenuItem{
     .{ .id = 1, .label = "Store Clipboard (default Ctrl+Alt+L)", .command = "app.store" },
@@ -162,7 +170,7 @@ const WorkLogApp = struct {
     pending_clipboard_read: bool = false,
     clip_snapshot: ClipboardSnapshot = .{},
     started: bool = false,
-    handlers: [12]native_sdk.bridge.Handler = undefined,
+    handlers: [13]native_sdk.bridge.Handler = undefined,
 
     fn app(self: *@This()) native_sdk.App {
         return .{
@@ -190,6 +198,7 @@ const WorkLogApp = struct {
             .{ .name = "app.save-settings", .context = self, .invoke_fn = saveSettingsHandler },
             .{ .name = "app.export-data", .context = self, .invoke_fn = exportDataHandler },
             .{ .name = "app.toggle-weekends", .context = self, .invoke_fn = toggleWeekendsHandler },
+            .{ .name = "app.check-updates", .context = self, .invoke_fn = checkUpdatesHandler },
         };
         return .{
             .policy = .{ .enabled = true, .commands = &app_bridge_policies },
@@ -208,8 +217,20 @@ const WorkLogApp = struct {
         pos = appendStr(output, pos, ",\"status\":");
         const status_json = native_sdk.bridge.writeJsonStringValue(output[pos..], currentStatus());
         pos += status_json.len;
+        pos = appendStr(output, pos, ",\"update_state\":\"");
+        pos = appendStr(output, pos, @tagName(update_ui_state));
+        pos = appendStr(output, pos, "\",\"update_latest\":");
+        const latest_json = native_sdk.bridge.writeJsonStringValue(output[pos..], update_latest_buf[0..update_latest_len]);
+        pos += latest_json.len;
         pos = appendStr(output, pos, "}");
         return output[0..pos];
+    }
+
+    fn checkUpdatesHandler(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        _ = invocation;
+        const self: *@This() = @ptrCast(@alignCast(context));
+        startUpdateCheck(true);
+        return self.renderCurrentViewJson(output);
     }
 
     fn getCalendarHandler(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -275,7 +296,7 @@ const WorkLogApp = struct {
             .light => "light",
             .dark => "dark",
         };
-        return std.fmt.bufPrint(output, "{{\"work_start_hour\":{d},\"work_end_hour\":{d},\"theme\":\"{s}\",\"fill_gaps\":{s},\"hotkey_mods\":{d},\"hotkey_key\":{d},\"run_at_startup\":{s}}}", .{
+        return std.fmt.bufPrint(output, "{{\"work_start_hour\":{d},\"work_end_hour\":{d},\"theme\":\"{s}\",\"fill_gaps\":{s},\"hotkey_mods\":{d},\"hotkey_key\":{d},\"run_at_startup\":{s},\"check_updates\":{s},\"version\":\"{s}\"}}", .{
             work_start_hour,
             work_end_hour,
             theme_str,
@@ -283,6 +304,8 @@ const WorkLogApp = struct {
             hotkey_mods,
             hotkey_key,
             @as([]const u8, if (isRunAtStartupEnabled()) "true" else "false"),
+            @as([]const u8, if (check_updates) "true" else "false"),
+            app_version,
         }) catch "{}";
     }
 
@@ -314,6 +337,10 @@ const WorkLogApp = struct {
         }
         if (jsonUnsignedField(payload, "hotkey_key")) |v| {
             if (isValidHotkeyKey(v)) hotkey_key = v;
+        }
+
+        if (jsonBoolField(payload, "check_updates")) |v| {
+            check_updates = v;
         }
 
         self.saveSettings();
@@ -372,6 +399,9 @@ const WorkLogApp = struct {
         });
         setupTrayOnlyWindow(launchedFromStartup());
         try runtime.startTimer(hotkey_timer_id, hotkey_interval_ns, true);
+        // Update checks are best-effort: a timer failure must not stop the app.
+        runtime.startTimer(update_first_timer_id, update_first_delay_ns, false) catch {};
+        runtime.startTimer(update_daily_timer_id, update_interval_ns, true) catch {};
     }
 
     fn event(context: *anyopaque, runtime: *native_sdk.Runtime, event_value: native_sdk.Event) anyerror!void {
@@ -394,6 +424,11 @@ const WorkLogApp = struct {
                         _ = w32.ShowWindow(hwnd, w32.SW_SHOW);
                         _ = w32.SetForegroundWindow(hwnd);
                     }
+                } else if (std.mem.eql(u8, cmd.name, "app.open-release-page")) {
+                    runtime.openExternalUrl(update_check.release_page_url) catch |err| {
+                        debugLogWithText("open release page failed: ", @errorName(err));
+                        setStatus("Could not open the release page in the browser.");
+                    };
                 } else if (std.mem.eql(u8, cmd.name, "app.exit")) {
                     if (main_hwnd) |hwnd| {
                         _ = w32.DestroyWindow(hwnd);
@@ -419,7 +454,11 @@ const WorkLogApp = struct {
                         restoreClipboard(&self.clip_snapshot);
                         self.clip_snapshot.deinit();
                     }
+                } else if (timer.id == update_first_timer_id or timer.id == update_daily_timer_id) {
+                    if (check_updates) startUpdateCheck(false);
                 }
+                // Pick up a finished background update check on the UI thread.
+                if (update_check.poll()) |result| handleUpdateResult(runtime, result);
             },
             .lifecycle => |lifecycle| switch (lifecycle) {
                 .activate => {
@@ -724,6 +763,8 @@ const WorkLogApp = struct {
             } else if (std.mem.eql(u8, key, "hotkey_mods")) {
                 const v = std.fmt.parseUnsigned(u8, value, 10) catch hotkey_mods;
                 if (isValidHotkeyMods(v)) hotkey_mods = v;
+            } else if (std.mem.eql(u8, key, "check_updates")) {
+                check_updates = !std.mem.eql(u8, value, "0");
             } else if (std.mem.eql(u8, key, "hotkey_key")) {
                 const v = std.fmt.parseUnsigned(u8, value, 10) catch hotkey_key;
                 if (isValidHotkeyKey(v)) hotkey_key = v;
@@ -750,7 +791,7 @@ const WorkLogApp = struct {
             .dark => "dark",
         };
         var write_buf: [256]u8 = undefined;
-        const content = std.fmt.bufPrint(&write_buf, "work_start_hour={d}\nwork_end_hour={d}\ntheme={s}\nfill_gaps={d}\nshow_weekends={d}\nhotkey_mods={d}\nhotkey_key={d}\n", .{
+        const content = std.fmt.bufPrint(&write_buf, "work_start_hour={d}\nwork_end_hour={d}\ntheme={s}\nfill_gaps={d}\nshow_weekends={d}\nhotkey_mods={d}\nhotkey_key={d}\ncheck_updates={d}\n", .{
             work_start_hour,
             work_end_hour,
             theme_str,
@@ -758,6 +799,7 @@ const WorkLogApp = struct {
             @as(u8, if (show_weekends) 1 else 0),
             hotkey_mods,
             hotkey_key,
+            @as(u8, if (check_updates) 1 else 0),
         }) catch return;
         var written: u32 = 0;
         _ = w32.WriteFile(handle, content.ptr, @intCast(content.len), &written, null);
@@ -1120,6 +1162,67 @@ fn setStatus(text: []const u8) void {
 
 fn currentStatus() []const u8 {
     return status_buf[0..status_len];
+}
+
+// ---- Update check (UI-thread side) --------------------------------------
+//
+// update_check.zig does the network work on a background thread; this is
+// what the page sees. `update_ui_state` is serialized by name into the
+// bridge JSON, so its tag names are part of the JS contract.
+
+const UpdateUiState = enum { idle, checking, current, available, failed };
+var update_ui_state: UpdateUiState = .idle;
+var update_latest_buf: [32]u8 = undefined;
+var update_latest_len: usize = 0;
+/// Version we've already shown a toast for, so the daily check doesn't
+/// nag about the same release every day.
+var update_notified_buf: [32]u8 = undefined;
+var update_notified_len: usize = 0;
+
+fn startUpdateCheck(manual: bool) void {
+    _ = update_check.start(app_version, manual);
+    if (manual or update_ui_state != .available) update_ui_state = .checking;
+    if (manual) setStatus("Checking for updates...");
+}
+
+fn handleUpdateResult(runtime: *native_sdk.Runtime, result: update_check.Result) void {
+    switch (result.outcome) {
+        .available => {
+            const n = @min(result.latest.len, update_latest_buf.len);
+            @memcpy(update_latest_buf[0..n], result.latest[0..n]);
+            update_latest_len = n;
+            update_ui_state = .available;
+            const latest = update_latest_buf[0..n];
+
+            var msg_buf: [96]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "Work Log {s} is available (you have {s}).", .{ latest, app_version }) catch "A new version of Work Log is available.";
+            setStatus(msg);
+
+            const already_notified = std.mem.eql(u8, update_notified_buf[0..update_notified_len], latest);
+            if (!already_notified or result.manual) {
+                showToast(runtime, "Update available", msg);
+                @memcpy(update_notified_buf[0..n], latest);
+                update_notified_len = n;
+            }
+        },
+        .up_to_date => {
+            update_ui_state = .current;
+            if (result.manual) {
+                var msg_buf: [64]u8 = undefined;
+                setStatus(std.fmt.bufPrint(&msg_buf, "You're on the latest version ({s}).", .{app_version}) catch "You're on the latest version.");
+            }
+        },
+        .failed => {
+            // Keep showing a previously found update rather than an error.
+            if (update_ui_state != .available) update_ui_state = .failed;
+            if (result.manual) {
+                setStatus("Couldn't check for updates. Check your network connection and try again.");
+            } else {
+                debugLog("update check: automatic check failed");
+            }
+        },
+        .idle, .checking => {},
+    }
 }
 
 fn showToast(runtime: *native_sdk.Runtime, title: []const u8, body: []const u8) void {
@@ -1823,8 +1926,20 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
         \\:root[data-theme="dark"] .modal-panel input,:root[data-theme="dark"] .modal-panel select{background:#0f1117;color:#e5e7eb;border-color:#2d3140}
         \\:root[data-theme="dark"] .hotkey-field span{background:#0f1117;color:#e5e7eb}
         \\:root[data-theme="dark"] .hotkey-field button{background:#0f1117;color:#e5e7eb;border-color:#2d3140}
+        \\.update-banner{display:none;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap;margin:0 0 12px 0;padding:8px 12px;border-radius:8px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;font-size:14px}
+        \\.update-banner button{font-size:13px;padding:5px 12px;border:1px solid #93c5fd;border-radius:6px;cursor:pointer;background:#fff;color:#1e40af}
+        \\.update-banner button.primary{background:#3b82f6;border-color:#3b82f6;color:#fff}
+        \\.update-status{font-size:12px;color:#6b7280;margin:-6px 0 12px 0;text-align:right;min-height:16px}
+        \\:root[data-theme="dark"] .update-banner{background:#172554;border-color:#1e3a8a;color:#dbeafe}
+        \\:root[data-theme="dark"] .update-banner button{background:#0f1117;color:#bfdbfe;border-color:#1e3a8a}
+        \\:root[data-theme="dark"] .update-banner button.primary{background:#2563eb;border-color:#2563eb;color:#fff}
         \\</style>
         \\</head><body>
+        \\<div id="update-banner" class="update-banner" role="status">
+        \\<span id="update-banner-text"></span>
+        \\<button class="primary" onclick="openReleasePage()">View release</button>
+        \\<button onclick="dismissUpdateBanner()">Dismiss</button>
+        \\</div>
     );
 
     pos = appendStr(buf, pos,
@@ -1882,6 +1997,9 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
         \\<div class="modal-row"><label>Global shortcut</label><div class="hotkey-field"><span id="set-hotkey-display">Ctrl+Alt+L</span><button type="button" onclick="recordHotkey()">Record</button><button type="button" onclick="resetHotkey()">Reset</button></div></div>
         \\<div class="hotkey-hint" id="hotkey-hint">Default: Ctrl+Alt+L</div>
         \\<div class="modal-row"><label>Backup</label><button onclick="exportData()">Export CSV&hellip;</button></div>
+        \\<div class="modal-row"><label for="set-updates">Check for updates automatically<br><span class="sub" style="font-size:12px;margin:0">Once a day; only notifies, never installs</span></label><input type="checkbox" id="set-updates"></div>
+        \\<div class="modal-row"><label>Version <span id="set-version"></span></label><button type="button" onclick="checkUpdatesNow()">Check now</button></div>
+        \\<div class="update-status" id="update-status"></div>
         \\<div class="modal-actions">
         \\<button onclick="closeSettings()">Cancel</button>
         \\<button class="primary" onclick="saveSettingsForm()">Save</button>
@@ -2045,6 +2163,41 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
         \\    lastStatus = r.status;
         \\    document.getElementById("app-status").textContent = r.status;
         \\  }
+        \\  if(r && typeof r.update_state === "string") applyUpdateState(r.update_state, r.update_latest || "");
+        \\}
+        \\let updateState = "idle", latestUpdate = "", dismissedUpdate = "";
+        \\function applyUpdateState(state, latest){
+        \\  updateState = state;
+        \\  latestUpdate = latest;
+        \\  const banner = document.getElementById("update-banner");
+        \\  const show = state === "available" && latest && latest !== dismissedUpdate;
+        \\  if(show) document.getElementById("update-banner-text").textContent = "Work Log " + latest + " is available.";
+        \\  banner.style.display = show ? "flex" : "none";
+        \\  const labels = {
+        \\    checking: "Checking for updates…",
+        \\    current: "You're on the latest version.",
+        \\    available: "Version " + latest + " is available.",
+        \\    failed: "Couldn't check for updates. Check your network connection."
+        \\  };
+        \\  document.getElementById("update-status").textContent = labels[state] || "";
+        \\}
+        \\function dismissUpdateBanner(){
+        \\  dismissedUpdate = latestUpdate;
+        \\  document.getElementById("update-banner").style.display = "none";
+        \\}
+        \\async function openReleasePage(){
+        \\  try{
+        \\    if(window.zero&&window.zero.commands){
+        \\      await window.zero.commands.invoke("app.open-release-page");
+        \\    }
+        \\  }catch(e){console.error(e)}
+        \\}
+        \\async function checkUpdatesNow(){
+        \\  await callNav("app.check-updates");
+        \\  for(let i=0; i<25 && updateState === "checking"; i++){
+        \\    await new Promise(function(res){ setTimeout(res, 800); });
+        \\    await refreshCalendar();
+        \\  }
         \\}
         \\async function refreshCalendar(){
         \\  try{
@@ -2117,6 +2270,9 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
         \\      document.getElementById("set-theme").value = s.theme;
         \\      document.getElementById("set-fillgaps").checked = !!s.fill_gaps;
         \\      document.getElementById("set-startup").checked = !!s.run_at_startup;
+        \\      document.getElementById("set-updates").checked = s.check_updates !== false;
+        \\      document.getElementById("set-version").textContent = s.version || "";
+        \\      document.getElementById("update-status").textContent = "";
         \\      pendingHotkeyMods = s.hotkey_mods;
         \\      pendingHotkeyKey = s.hotkey_key;
         \\      document.getElementById("set-hotkey-display").textContent = hotkeyLabel(pendingHotkeyMods, pendingHotkeyKey);
@@ -2153,6 +2309,7 @@ pub fn writeHtmlToBuffer(buf: []u8, entries: []const Entry) usize {
         \\        theme: document.getElementById("set-theme").value,
         \\        fill_gaps: document.getElementById("set-fillgaps").checked,
         \\        run_at_startup: document.getElementById("set-startup").checked,
+        \\        check_updates: document.getElementById("set-updates").checked,
         \\        hotkey_mods: pendingHotkeyMods,
         \\        hotkey_key: pendingHotkeyKey
         \\      };
@@ -3016,4 +3173,24 @@ test "an overflowing view renders a notice instead of truncated markup" {
     var big: [16 * 1024]u8 = undefined;
     const n2 = writeViewBodyChecked(&big, 0, &entries);
     try std.testing.expect(std.mem.indexOf(u8, big[0..n2], "Too many entries") == null);
+}
+
+test {
+    // Pull in update_check.zig's own tests.
+    _ = update_check;
+}
+
+test "bridge JSON exposes update state for the banner" {
+    update_ui_state = .available;
+    @memcpy(update_latest_buf[0..5], "0.4.0");
+    update_latest_len = 5;
+    defer {
+        update_ui_state = .idle;
+        update_latest_len = 0;
+    }
+    var out: [64 * 1024]u8 = undefined;
+    app_state.entry_count = 0;
+    const json = app_state.renderCurrentViewJson(&out);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"update_state\":\"available\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"update_latest\":\"0.4.0\"") != null);
 }
